@@ -138,3 +138,40 @@ fn root_scan_includes_visible_user_directory_once() {
     .unwrap();
     assert!(saw_mounts);
 }
+
+#[test]
+fn parallel_directory_batches_count_cross_directory_links_once() {
+    let fixture = Fixture::new();
+    let original = fixture.0.join("original");
+    fs::write(&original, vec![1; 8192]).unwrap();
+    let mut expected = fs::metadata(&original).unwrap().blocks() * 512;
+    for index in 0..12 {
+        let dir = fixture.0.join(index.to_string()).join("nested");
+        fs::create_dir_all(&dir).unwrap();
+        fs::hard_link(&original, dir.join("alias")).unwrap();
+        let path = dir.join("data");
+        fs::write(&path, vec![2; 8192]).unwrap();
+        expected += fs::metadata(path).unwrap().blocks() * 512;
+    }
+    let tree = Mutex::new(Tree::new(fixture.0.clone()));
+    let gate = Gate::default();
+    let device = fs::metadata(&fixture.0).unwrap().dev() as u64;
+    pool::scan(&tree, &gate, device, 4).unwrap();
+    assert_eq!(tree.lock().unwrap().files, 25);
+    assert_eq!(tree.lock().unwrap().bytes(), expected);
+    // Shrink a directory after its initial aggregate has reached the root.
+    let dir = fixture.0.join("0/nested");
+    let path = dir.join("data");
+    let allocated = fs::metadata(&path).unwrap().blocks() * 512;
+    fs::write(path, b"").unwrap();
+    let id = tree.lock().unwrap().lookup(&dir).unwrap();
+    visit(
+        &tree,
+        &gate,
+        device,
+        &mut VecDeque::from([(id, false)]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(tree.lock().unwrap().bytes(), expected - allocated);
+}

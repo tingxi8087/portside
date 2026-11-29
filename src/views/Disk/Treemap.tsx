@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from "react";
-import { Tooltip } from "paper-ink";
+import { useEffect, useId, useRef, useState } from "react";
 import type { DiskEntry } from "@/services/disk";
 
 export function bytes(value: number) {
@@ -50,6 +49,7 @@ export default function Treemap({
   origin,
   scanning,
   onContextMenu,
+  hovered,
   onHover,
   onOpen,
 }: {
@@ -57,6 +57,7 @@ export default function Treemap({
   origin: string;
   scanning: boolean;
   onContextMenu: (event: React.MouseEvent, entry: DiskEntry) => void;
+  hovered?: number;
   onHover: (id?: number) => void;
   entries: DiskEntry[];
   total: number;
@@ -77,6 +78,8 @@ export default function Treemap({
   const rest = total - items.reduce((sum, entry) => sum + entry.size, 0);
   if (rest > 0)
     items.push({ id: -1, name: "其他项目", directory: false, size: rest });
+  const tipId = useId();
+  const active = items.find((item) => item.id === hovered);
   return (
     <div
       className="disk-map"
@@ -86,53 +89,52 @@ export default function Treemap({
     >
       {layout(items, { x: 0, y: 0, ...size }).map(({ entry, x, y, w, h }) => {
         const title = `${entry.name} · ${bytes(entry.size)}`;
-        const fullPath =
-          entry.id < 0
-            ? "其余项目合计"
-            : path.replace(/\/$/, "") + "/" + entry.name;
-        const info = (
-          <div className="disk-tip">
-            <strong>{entry.name}</strong>
-            <small>{fullPath}</small>
-            <span>
-              {bytes(entry.size)} · 占当前目录{" "}
-              {((entry.size / total) * 100).toFixed(1)}%
-              {scanning ? " · 统计中" : ""}
-            </span>
-          </div>
-        );
         return (
-          <Tooltip key={entry.id} title={info} trigger={["hover", "focus"]}>
-            <button
-              aria-label={title}
-              aria-disabled={entry.id < 0}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                if (entry.id >= 0) onContextMenu(event, entry);
-              }}
-              onMouseEnter={() => onHover(entry.id)}
-              onMouseLeave={() => onHover()}
-              onFocus={() => onHover(entry.id)}
-              onBlur={() => onHover()}
-              className={selected === entry.id ? "is-selected" : ""}
-              style={{
-                left: x,
-                top: y,
-                width: w,
-                height: h,
-                background: `color-mix(in srgb,var(--text) ${8 + (Math.abs(entry.id) % 5) * 4}%,var(--bg))`,
-              }}
-              onClick={() => {
-                if (entry.id >= 0)
-                  onOpen(entry, `${x + w / 2}px ${y + h / 2}px`);
-              }}
-            >
-              {w > 55 && h > 25 && <strong>{entry.name}</strong>}
-              {w > 60 && h > 44 && <small>{bytes(entry.size)}</small>}
-            </button>
-          </Tooltip>
+          <button
+            key={entry.id}
+            aria-describedby={entry.id === hovered ? tipId : undefined}
+            aria-label={title}
+            aria-disabled={entry.id < 0}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              if (entry.id >= 0) onContextMenu(event, entry);
+            }}
+            onMouseEnter={() => onHover(entry.id)}
+            onMouseLeave={() => onHover()}
+            onFocus={() => onHover(entry.id)}
+            onBlur={() => onHover()}
+            className={selected === entry.id ? "is-selected" : ""}
+            style={{
+              left: x,
+              top: y,
+              width: w,
+              height: h,
+              background: `color-mix(in srgb,var(--text) ${8 + (Math.abs(entry.id) % 5) * 4}%,var(--bg))`,
+            }}
+            onClick={() => {
+              if (entry.id >= 0) onOpen(entry, `${x + w / 2}px ${y + h / 2}px`);
+            }}
+          >
+            {w > 55 && h > 25 && <strong>{entry.name}</strong>}
+            {w > 60 && h > 44 && <small>{bytes(entry.size)}</small>}
+          </button>
         );
       })}
+      {active && (
+        <div className="disk-tip" role="tooltip" id={tipId}>
+          <strong>{active.name}</strong>
+          <small>
+            {active.id < 0
+              ? "其余项目合计"
+              : path.replace(/\/$/, "") + "/" + active.name}
+          </small>
+          <span>
+            {bytes(active.size)} · 占当前目录{" "}
+            {((active.size / total) * 100).toFixed(1)}%
+            {scanning ? " · 统计中" : ""}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

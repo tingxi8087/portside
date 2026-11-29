@@ -87,8 +87,8 @@
   outline: 2px solid var(--text);
   outline-offset: -2px;
 }
-.disk-map strong,
-.disk-map small {
+.disk-map button strong,
+.disk-map button small {
   max-width: 100%;
   box-sizing: border-box;
   padding: 0 8px;
@@ -97,10 +97,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.disk-map strong {
+.disk-map button strong {
   font-size: 12px;
 }
-.disk-map small {
+.disk-map button small {
   font-size: 10px;
 }
 .disk-rows {
@@ -188,7 +188,20 @@
   animation: disk-scan 1.8s linear infinite;
 }
 .disk-tip {
-  max-width: 310px;
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  pointer-events: none;
+  max-width: min(310px, calc(100% - 16px));
+  box-sizing: border-box;
+  padding: 10px 12px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 3px 12px #0002;
+  font-size: 11px;
   display: grid;
   gap: 4px;
   overflow-wrap: anywhere;

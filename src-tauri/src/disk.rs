@@ -1,4 +1,5 @@
 //! One visible analysis owns its tree, scanner and filesystem subscription.
+mod pool;
 mod read;
 mod tree;
 use notify::{Event, RecursiveMode, Watcher};
@@ -9,7 +10,10 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc, Condvar, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -25,6 +29,7 @@ struct Control {
 }
 #[derive(Default)]
 struct Gate {
+    focus: AtomicUsize,
     control: Mutex<Control>,
     wake: Condvar,
 }
@@ -114,20 +119,40 @@ fn visit(
         if !gate.runnable() {
             break;
         }
-        let (path, mut stale) = {
-            let mut t = tree.lock().unwrap();
-            let Some(path) = t.path(id) else { continue };
-            t.current = path.clone();
-            (path, if initial { None } else { t.child_ids(id) })
+        read_directory(tree, gate, device, id, deep, initial, |items| {
+            queue.extend(items)
+        })?;
+    }
+    Ok(())
+}
+
+fn read_directory(
+    tree: &Mutex<Tree>,
+    gate: &Gate,
+    device: u64,
+    id: usize,
+    deep: bool,
+    initial: bool,
+    mut enqueue: impl FnMut(Vec<(usize, bool)>),
+) -> Result<(), String> {
+    let (path, mut stale) = {
+        let mut t = tree.lock().unwrap();
+        let Some(path) = t.path(id) else {
+            return Ok(());
         };
-        // The merged startup namespace already exposes Data through firmlinks
-        // such as /Users. Its backing mount would count the same files twice.
-        let result = read::entries(&path, |batch, skipped| {
-            if !gate.runnable() {
-                return false;
-            }
-            let mut t = tree.lock().unwrap();
-            t.skipped += skipped;
+        t.current = path.clone();
+        (path, if initial { None } else { t.child_ids(id) })
+    };
+    // The merged startup namespace already exposes Data through firmlinks
+    // such as /Users. Its backing mount would count the same files twice.
+    let result = read::entries(&path, |batch, skipped| {
+        if !gate.runnable() {
+            return false;
+        }
+        let mut t = tree.lock().unwrap();
+        let mut discovered = Vec::new();
+        t.skipped += skipped;
+        t.batch(id, |t| {
             for item in batch {
                 if item.dev != device || backing_mounts(&t.root, &path, &item.name) {
                     t.skipped += 1;
@@ -139,26 +164,30 @@ fn visit(
                     stale.remove(&child);
                 }
                 if new || deep && dir {
-                    queue.push_back((child, deep))
+                    discovered.push((child, deep))
                 }
             }
-            t.revision += 1;
-            true
         });
-        if !gate.runnable() {
-            break;
+        t.revision += 1;
+        drop(t);
+        if !discovered.is_empty() {
+            enqueue(discovered)
         }
-        let mut t = tree.lock().unwrap();
-        match result {
-            Err(e) if id == 0 => return Err(e.to_string()),
-            Err(_) => t.skipped += 1,
-            Ok(()) => {
-                if let Some(stale) = stale {
-                    for child in stale {
-                        t.remove(child)
-                    }
-                    t.revision += 1
+        true
+    });
+    if !gate.runnable() {
+        return Ok(());
+    }
+    let mut t = tree.lock().unwrap();
+    match result {
+        Err(e) if id == 0 => return Err(e.to_string()),
+        Err(_) => t.skipped += 1,
+        Ok(()) => {
+            if let Some(stale) = stale {
+                for child in stale {
+                    t.remove(child)
                 }
+                t.revision += 1
             }
         }
     }
@@ -170,7 +199,7 @@ fn work(tree: &Mutex<Tree>, gate: &Arc<Gate>) -> Result<(), String> {
     let device = fs::metadata(&root).map_err(|e| e.to_string())?.dev() as u64;
     tree.lock().unwrap().root = root.clone();
     let watcher = observe(&root, gate);
-    visit(tree, gate, device, &mut VecDeque::from([(0, false)]), true)?;
+    pool::scan(tree, gate, device, pool::READERS)?;
     if let Err(e) = &watcher {
         tree.lock().unwrap().warning = format!("自动更新不可用：{e}");
     }
@@ -306,6 +335,7 @@ pub fn disk_list(
     revision: Option<u64>,
 ) -> Result<Snapshot, String> {
     state.with(&job, |j| {
+        j.gate.focus.store(id, AtomicOrdering::Relaxed);
         let t = j.tree.lock().unwrap();
         Snapshot {
             phase: t.phase,

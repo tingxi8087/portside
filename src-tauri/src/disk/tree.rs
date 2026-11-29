@@ -32,6 +32,7 @@ pub(super) struct Tree {
     pub root: PathBuf,
     nodes: HashMap<usize, Node>,
     next: usize,
+    batch_parent: Option<usize>,
     links: HashMap<u64, BTreeSet<usize>>,
     pub files: u64,
     pub skipped: u64,
@@ -57,6 +58,7 @@ impl Tree {
             root,
             nodes,
             next: 1,
+            batch_parent: None,
             links: HashMap::new(),
             files: 0,
             skipped: 0,
@@ -129,6 +131,32 @@ impl Tree {
                 .collect(),
         }
     }
+    pub fn in_subtree(&self, mut id: usize, root: usize) -> bool {
+        while id != root {
+            if id == 0 {
+                return false;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                return false;
+            };
+            id = node.parent;
+        }
+        true
+    }
+
+    // Child and hard-link sizes stay current within the batch. Propagate this
+    // directory's net change to its ancestors once, before releasing the tree.
+    pub fn batch(&mut self, parent: usize, apply: impl FnOnce(&mut Self)) {
+        let old = self.nodes[&parent].size;
+        self.batch_parent = Some(parent);
+        apply(self);
+        self.batch_parent = None;
+        if parent != 0 {
+            let node = self.nodes.get_mut(&parent).unwrap();
+            let updated = std::mem::replace(&mut node.size, old);
+            self.size(parent, updated);
+        }
+    }
     fn size(&mut self, mut id: usize, value: u64) {
         let old = self.nodes[&id].size;
         if old == value {
@@ -137,7 +165,7 @@ impl Tree {
         loop {
             let node = self.nodes.get_mut(&id).unwrap();
             node.size = node.size - old + value;
-            if id == 0 {
+            if id == 0 || Some(id) == self.batch_parent {
                 break;
             }
             id = node.parent;

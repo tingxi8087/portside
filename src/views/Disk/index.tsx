@@ -406,6 +406,7 @@ export default function Disk() {
                   entries={listing.entries}
                   total={listing.size}
                   selected={selectedId}
+                  hovered={hover}
                   onHover={setHover}
                   onContextMenu={showContext}
                   onOpen={open}
