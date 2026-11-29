@@ -9,12 +9,13 @@ const MIN_WIDTH=240;
 const MAX_WIDTH=520;
 const RAIL_WIDTH=6;
 
-export default function ResizableWorkspace({children,sidebar,label,className=''}:{children:ReactNode;sidebar:ReactNode;label:string;className?:string}) {
+export default function ResizableWorkspace({children,sidebar,label,onCollapsedChange,className=''}:{children:ReactNode;sidebar:ReactNode;label:string;onCollapsedChange?:(collapsed:boolean)=>void;className?:string}) {
   const root=useRef<HTMLDivElement>(null);
   const sideId=useId();
   const [available,setAvailable]=useState(window.innerWidth);
   const [width,setWidth]=useState(()=>window.innerWidth<=760?260:DEFAULT_WIDTH);
   const [collapsed,setCollapsed]=useState(false);
+  useEffect(()=>{onCollapsedChange?.(collapsed)},[collapsed,onCollapsedChange]);
   const [resizing,setResizing]=useState(false);
   const drag=useRef<{x:number;width:number}|undefined>(undefined);
   const maxWidth=Math.max(0,Math.min(MAX_WIDTH,available-360-RAIL_WIDTH));

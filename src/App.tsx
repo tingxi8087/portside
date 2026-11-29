@@ -4,17 +4,18 @@ import { listen } from '@tauri-apps/api/event';
 import { normalizeMetrics, updateFloating } from '@/services/floating';
 import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { App as InkApp, ConfigProvider, Modal, Tabs, Button, Input } from 'paper-ink';
-import { IconPlugConnected, IconActivity, IconTerminal2, IconServer, IconSettings, IconCommand, IconSearch, IconBolt, IconPlus, IconChevronRight } from 'paper-ink/icons';
+import { IconDatabase, IconPlugConnected, IconActivity, IconTerminal2, IconServer, IconSettings, IconCommand, IconSearch, IconBolt, IconPlus, IconChevronRight } from 'paper-ink/icons';
 import { useWorkspace } from '@/store/workspace';
 import { lastConfigError } from '@/services/config';
 import { createSession } from '@/components/TerminalPane';
+import Disk from '@/views/Disk';
 import Ports from '@/views/Ports';
 import Processes from '@/views/Processes';
 import Terminal from '@/views/Terminal';
 import SSH from '@/views/SSH';
 import Settings from '@/views/Settings';
 
-const links=[{to:'/terminal',label:'终端',Icon:IconTerminal2},{to:'/ssh',label:'SSH',Icon:IconServer},{to:'/ports',label:'端口',Icon:IconPlugConnected},{to:'/processes',label:'进程',Icon:IconActivity}];
+const links=[{to:'/terminal',label:'终端',Icon:IconTerminal2},{to:'/ssh',label:'SSH',Icon:IconServer},{to:'/ports',label:'端口',Icon:IconPlugConnected},{to:'/processes',label:'进程',Icon:IconActivity},{to:'/disk',label:'磁盘',Icon:IconDatabase}];
 function Shell() {
   const {shortcuts,servers,addSession,settings}=useWorkspace();const navigate=useNavigate();const location=useLocation();
   const [palette,setPalette]=useState(false);const [query,setQuery]=useState('');
@@ -25,7 +26,7 @@ function Shell() {
   useEffect(()=>{
     const switchTab=(event:KeyboardEvent)=>{
       if(!event.metaKey||event.ctrlKey||event.altKey||event.shiftKey||event.isComposing)return;
-      const index=['1','2','3','4'].indexOf(event.key);
+      const index=links.map((_,i)=>String(i+1)).indexOf(event.key);
       if(index<0||Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).some(dialog=>!dialog.closest('[hidden]')))return;
       event.preventDefault();event.stopPropagation();
       if(!event.repeat)navigate(links[index].to);
@@ -55,6 +56,7 @@ function Shell() {
       <div className="route-page" hidden={location.pathname!=='/ssh'}><SSH/></div>
       <div className="route-page" hidden={location.pathname!=='/ports'}><Ports/></div>
       <div className="route-page" hidden={location.pathname!=='/processes'}><Processes/></div>
+      <div className="route-page" hidden={location.pathname!=='/disk'}><Disk/></div>
       <Routes>{links.map(link=><Route key={link.to} path={link.to} element={null}/>)}<Route path="*" element={<Navigate to="/terminal" replace/>}/></Routes>
     </main>
     <Modal open={settingsOpen} onCancel={()=>setSettingsOpen(false)} width={640} footer={null} title="设置" rootClassName="settings-modal"><Settings/></Modal>

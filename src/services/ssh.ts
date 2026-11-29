@@ -9,7 +9,10 @@ export type RemoteTextFile={path:string;size:number;content:string|null;revision
 export type RemoteDirectory={path:string;files:RemoteFile[]};
 export type TransferEvent={id:string;name:string;transferred:number;total:number;status:'running'|'completed'};
 function native(){if(!isTauri())throw new Error('SSH 和文件管理需要在 Portside 桌面 App 中使用')}
+export type RemoteSpace={total:number;used:number};
+export type RemoteSample={cpuTotal:number;cpuIdle:number;memory:RemoteSpace;disk:RemoteSpace|null};
 export const ssh={
+ monitor:(serverId:string,includeDisk:boolean)=>invoke<RemoteSample>('ssh_monitor',{serverId,includeDisk}),
  hostInfo:(target:Server)=>{native();return invoke<HostInfo>('ssh_host_info',{target})},
  trust:(target:Server,fingerprint:string,expectedPreviousFingerprint?:string)=>invoke<void>('ssh_trust_host',{target,fingerprint,expectedPreviousFingerprint:expectedPreviousFingerprint??null}),
  connect:(target:Server,credentials?:Credentials,testOnly=false)=>{native();return invoke<ConnectionInfo>('ssh_connect',{target,credentials:credentials??null,testOnly})},

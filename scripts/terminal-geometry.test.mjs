@@ -86,3 +86,11 @@ test('Shift+left/right use ordinary arrows in the main buffer and preserve alter
   f.runtime.terminal.buffer.active.type='normal';
   assert.equal(f.runtime.terminal.keyHandler({...event('ArrowLeft'),ctrlKey:true}),true);
 });
+
+test('a disconnect error remains visible after the backend cleanup exit event',async()=>{
+  const f=fixture();f.opening.resolve();await f.runtime.start;
+  f.emit({kind:'error',data:'SSH 连接无响应，请重新连接'});
+  f.emit({kind:'exit',code:-1});
+  assert.equal(f.runtime.status,'error');
+  assert.equal(f.runtime.detail,'SSH 连接无响应，请重新连接');
+});

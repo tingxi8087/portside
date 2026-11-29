@@ -121,3 +121,26 @@ node scripts/ssh-fixture.mjs stop /实际临时目录/portside-ssh-fixture-xxxx/
 最终一键回归：`node scripts/ssh-fixture.mjs test` **9/9 通过**（2.73 秒），包含凭据等待顺序和实际非读取远端输入压力测试。该轮最慢写入 IPC 528 微秒、关闭至 worker 退出 6.96 毫秒。结束后按 UUID 标签检查无本轮容器残留、专用临时目录已删除；原供原生 UI 验收的 22291 / 22292 两容器 ID 保持不变。最新 TypeScript 检查通过。
 
 最终 UI 自测完成后，旧 22291/22292 隔离容器、独立 Agent、测试镜像与临时材料均已按所有权核对后清理。后续复跑统一使用 `node scripts/ssh-fixture.mjs test` 自动创建动态端口环境。
+
+## 空闲保活与失联检测（2026-11-29）
+
+SSH 终端每 30 秒在同一 SSH 传输上进行一次轻量 channel-open / close 往返，不创建 PTY、Shell 或执行命令，也不向当前输入行发送字符。单次探测持续 60 秒仍未得到响应则结束失联终端（空闲起算通常约 90 秒内）；读写出现明确错误仍立即结束。服务器明确拒绝额外通道同样证明服务器在响应，避免 MaxSessions 等策略造成误断开。终端输出积压时仍执行探测；系统休眠后优先消费已收到的响应，再判断超时。
+
+断线错误不会被清理阶段的 exit 事件覆盖，原标签和输出保留。SSH 终端底部提供「重新连接」，通过现有主机指纹验证和凭据流程建立新的终端；旧输出保留在原标签，不重放原会话初始化命令。连接过程中禁用重复操作。本地终端不显示重连按钮。部署新版本后需要重新建立 SSH 会话来启用新工作线程。
+
+### 回归方法
+
+`node --test scripts/terminal-geometry.test.mjs` 包含「error 后紧跟 exit」回归：修复前退出事件覆盖断线原因，修复后保持 error 和原提示。
+
+独立 Python 虚拟环境安装 `paramiko` 后执行：
+
+```sh
+PORTSIDE_SSH_LIVENESS_PYTHON=/path/to/venv/bin/python \
+  cargo test --manifest-path src-tauri/Cargo.toml --lib liveness_live_tests -- --ignored --nocapture
+```
+
+测试服务来自 `scripts/ssh-liveness-fixture.py`，仅绑定随机本机端口，使用临时主机密钥和固定测试凭据，结束时回收子进程。探测间隔压缩为 100 ms、无响应超时为 350 ms，执行实际 SSH 握手、认证和终端工作线程，不连接用户服务器。四项测试通过：静默无响应超时、正常空闲后继续输入、服务器明确拒绝探测仍保持连接、渲染端输出积压期间依然检测失联。静默测试修复前失败（`silent connection remained ready: None`），修复后通过。
+
+浏览器验证工具连续超时，本次未验证重连按钮的实际点击与视觉效果；前端类型检查和构建通过。未替换、重启正在使用的已安装 App。
+
+补充结果：`node --test scripts/terminal-geometry.test.mjs scripts/terminal-reconnect.test.mjs` 共 9 项通过，覆盖断线原因保留、重连入口仅限失效 SSH 会话、回调目标正确，以及重连过程中禁用/加载状态。后端 `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1` 43 项通过、10 项环境相关测试默认跳过，其中新增的 4 项 SSH 隔离测试已按上述命令单独执行并通过。并行运行时原有网络采样测试出现一次网络计数不可用，单项与串行复跑均通过，未修改采样逻辑。

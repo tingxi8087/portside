@@ -1,6 +1,8 @@
 //! SSH is deliberately separate from local shells. Host keys are verified before authentication.
 pub mod text;
+pub mod monitor;
 mod posix_rename;
+mod liveness;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -431,6 +433,14 @@ fn start_terminal(
     directory: String,
     on_event: Channel<TerminalEvent>,
 ) -> Result<()> {
+    start_terminal_with_timing(session, session_id, cols, rows, directory, on_event,
+        Duration::from_secs(30), Duration::from_secs(60))
+}
+fn start_terminal_with_timing(
+    session: Session, session_id: String, cols: u32, rows: u32,
+    directory: String, on_event: Channel<TerminalEvent>,
+    interval: Duration, timeout: Duration,
+) -> Result<()> {
     let mut channel = session.channel_session().map_err(error)?;
     channel
         .request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))
@@ -454,6 +464,7 @@ fn start_terminal(
         .map_err(error)?
         .insert(session_id.clone(), controls.clone());
     std::thread::spawn(move || {
+        let mut liveness = liveness::Liveness::new(std::time::Instant::now(), interval, timeout);
         let mut pending = Vec::new();
         // Retry the same nonblocking libssh2 write buffer on EAGAIN. A priority
         // interrupt can discard queued chunks, but cannot replace an in-flight SSH packet.
@@ -463,6 +474,12 @@ fn start_terminal(
         let mut outstanding = 0usize;
         loop {
             if controls.close.load(Ordering::Acquire) {
+                break;
+            }
+            // Run even while renderer output is backpressured; a suspended UI
+            // must not disable connection health checks or priority close.
+            if let Err(detail) = liveness.tick(&session, std::time::Instant::now()) {
+                let _ = on_event.send(TerminalEvent { kind: "error".into(), data: Some(detail), code: None });
                 break;
             }
             outstanding = outstanding.saturating_sub(controls.ack.swap(0, Ordering::AcqRel));
@@ -1834,4 +1851,73 @@ mod input_pressure_live_tests {
         assert!(!state().terminals.lock().unwrap().contains_key(&id));
         println!("SSH input-pressure passed: actual remote receive-window EAGAIN, bounded 1MB queue, {refused} immediate rejections, worst write {slowest:?}, priority Ctrl+C clears pending paste, close+worker exit {:?}",close.elapsed());
     }
+}
+
+#[cfg(test)]
+mod liveness_live_tests {
+    use super::*;
+    use std::{io::BufRead, process::{Child, Command, Stdio}, time::Instant};
+    struct Fixture(Child);
+    impl Drop for Fixture { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+    fn run(mode: &str) {
+        let python = std::env::var("PORTSIDE_SSH_LIVENESS_PYTHON").expect("isolated Python with paramiko");
+        let mut child = Fixture(Command::new(python).arg("../scripts/ssh-liveness-fixture.py").arg(mode)
+            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+        let mut port = String::new();
+        std::io::BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut port).unwrap();
+        let target = Target { id: format!("heartbeat-{mode}"), host: "127.0.0.1".into(), port: port.trim().parse().unwrap(),
+            user: "fixture".into(), auth: "password".into(), private_key_path: None };
+        let session = handshake(&target).unwrap();
+        session.userauth_password("fixture", "fixture-only").unwrap();
+        let id = format!("liveness-{mode}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let channel = Channel::new(move |body| {
+            let json = match body { tauri::ipc::InvokeResponseBody::Json(json) => json,
+                tauri::ipc::InvokeResponseBody::Raw(bytes) => String::from_utf8(bytes).unwrap() };
+            let _ = tx.send(serde_json::from_str::<TerminalEvent>(&json).unwrap()); Ok(())
+        });
+        start_terminal_with_timing(session, id.clone(), 80, 24, "~".into(), channel,
+            Duration::from_millis(100), Duration::from_millis(350)).unwrap();
+        let start = Instant::now(); let mut error = None; let mut exited = false; let mut output = String::new();
+        while start.elapsed() < Duration::from_millis(1300) {
+            if let Ok(event) = rx.recv_timeout(Duration::from_millis(30)) {
+                match event.kind.as_str() {
+                    "error" => error = event.data,
+                    "exit" => { exited = true; break; },
+                    "data" => output.push_str(&event.data.unwrap_or_default()), _ => {},
+                }
+            }
+        }
+        if mode.starts_with("silent") {
+            if mode == "silent-pressure" { assert!(output.len() >= 262144, "fixture must hit renderer backpressure"); }
+            // Always clean up on a pre-fix assertion failure too.
+            let _ = ssh_terminal_close(id.clone());
+            assert!(error.as_deref().is_some_and(|text| text.contains("无响应")), "silent connection remained ready: {error:?}");
+            assert!(exited, "timed-out worker must exit and release its input queue");
+        } else {
+            assert!(error.is_none() && !exited, "healthy/rejected probe must not disconnect: {error:?}");
+            ssh_terminal_write(id.clone(), "STILL_INTERACTIVE\r".into()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !output.contains("STILL_INTERACTIVE") && Instant::now() < deadline {
+                if let Ok(event) = rx.recv_timeout(Duration::from_millis(30)) { if event.kind == "data" { output.push_str(&event.data.unwrap_or_default()); } }
+            }
+            assert!(output.contains("STILL_INTERACTIVE"), "idle healthy terminal lost input: {output}");
+            ssh_terminal_close(id.clone()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while terminal_control(&id).is_ok() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        assert!(terminal_control(&id).is_err(), "worker was not removed");
+    }
+    #[test]
+    #[ignore = "Requires disposable Python with paramiko; no external SSH server"]
+    fn ssh_silent_peer_times_out() { run("silent"); }
+    #[test]
+    #[ignore = "Requires disposable Python with paramiko; no external SSH server"]
+    fn ssh_silent_peer_times_out_while_renderer_is_backpressured() { run("silent-pressure"); }
+    #[test]
+    #[ignore = "Requires disposable Python with paramiko; no external SSH server"]
+    fn ssh_idle_peer_stays_interactive() { run("healthy"); }
+    #[test]
+    #[ignore = "Requires disposable Python with paramiko; no external SSH server"]
+    fn ssh_rejected_probe_still_proves_liveness() { run("deny"); }
 }

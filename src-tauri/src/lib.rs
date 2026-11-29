@@ -1,6 +1,7 @@
 mod config;
 mod floating;
 mod desktop;
+mod disk;
 mod system;
 mod terminal;
 mod ssh;
@@ -14,6 +15,7 @@ pub fn run() {
         .manage(floating::FloatingState::default())
         .manage(floating::FloatingMeter::default())
         .on_menu_event(|app,event|floating::menu_event(app,event.id().as_ref()))
+        .manage(disk::DiskState::default())
         .manage(config::ConfigLock::default())
         .manage(system::SystemMonitor::default())
         .manage(terminal::TerminalManager::default())
@@ -35,10 +37,10 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (window, event);
         })
-        .invoke_handler(tauri::generate_handler![floating::floating_configure, floating::floating_state, floating::floating_sample, floating::floating_open_main, floating::floating_toggle_main, floating::floating_menu, config::config_read, config::config_write, desktop::clipboard_read, desktop::clipboard_write, desktop::pick_directory, desktop::shortcut_import_file, desktop::shortcut_export_file, system::system_snapshot, system::terminate_process, terminal::terminal_start, terminal::terminal_write, terminal::terminal_resize, terminal::terminal_ack, terminal::terminal_close, terminal::terminal_has_tasks,
+        .invoke_handler(tauri::generate_handler![disk::disk_scan,disk::disk_stop,disk::disk_list,disk::disk_reveal,floating::floating_configure, floating::floating_state, floating::floating_sample, floating::floating_open_main, floating::floating_toggle_main, floating::floating_menu, config::config_read, config::config_write, desktop::clipboard_read, desktop::clipboard_write, desktop::pick_directory, desktop::shortcut_import_file, desktop::shortcut_export_file, system::system_snapshot, system::terminate_process, terminal::terminal_start, terminal::terminal_write, terminal::terminal_resize, terminal::terminal_ack, terminal::terminal_close, terminal::terminal_has_tasks,
             ssh::ssh_host_info,ssh::ssh_trust_host,ssh::ssh_save_credentials,ssh::ssh_delete_credentials,ssh::ssh_has_credentials,ssh::ssh_connect,ssh::ssh_disconnect,
             ssh::ssh_terminal_open,ssh::ssh_terminal_write,ssh::ssh_terminal_ack,ssh::ssh_terminal_resize,ssh::ssh_terminal_close,
-            ssh::text::ssh_text_read,ssh::text::ssh_text_save,ssh::ssh_list,ssh::ssh_file_action,ssh::ssh_transfer_cancel,ssh::ssh_pick_upload,ssh::ssh_pick_download,ssh::ssh_transfer])
+            ssh::text::ssh_text_read,ssh::text::ssh_text_save,ssh::monitor::ssh_monitor,ssh::ssh_list,ssh::ssh_file_action,ssh::ssh_transfer_cancel,ssh::ssh_pick_upload,ssh::ssh_pick_download,ssh::ssh_transfer])
         .build(tauri::generate_context!())
         .expect("error while building Portside")
         .run(|app, event| match event {

@@ -18,3 +18,7 @@
   background-color:var(--term-bg);
   color:var(--term-text);
 }
+
+.terminal-footer { align-items: center; gap: 12px; }
+.terminal-footer > span:first-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.terminal-footer > .pi-button, .terminal-footer > span:last-child { flex-shrink: 0; }

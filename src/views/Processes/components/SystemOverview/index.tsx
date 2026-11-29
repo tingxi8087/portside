@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom';
+import Usage from '@/components/Usage';
 import type { SystemOverview as Overview } from "@/services/system";
 import { floatingValue } from "@/services/floating";
 import type { ReactNode } from "react";
@@ -10,33 +12,6 @@ function uptime(seconds: number) {
   const minutes = Math.floor(seconds / 60);
   const hours = Math.floor(minutes / 60);
   return `${hours >= 24 ? `${Math.floor(hours / 24)} 天 ` : ""}${hours % 24} 小时 ${minutes % 60} 分钟`;
-}
-function Usage({
-  label,
-  value,
-  detail,
-}: {
-  label: string;
-  value: number | null;
-  detail?: string;
-}) {
-  const valid = value !== null && Number.isFinite(value);
-  return (
-    <section className="system-usage" aria-label={label}>
-      <div className="system-usage__heading">
-        <span>{label}</span>
-        <strong className="mono">
-          {valid ? `${Math.round(value)}%` : "—"}
-        </strong>
-      </div>
-      <progress
-        aria-label={`${label}使用率`}
-        max={100}
-        value={valid ? Math.max(0, Math.min(100, value)) : 0}
-      />
-      {detail && <p className="muted mono">{detail}</p>}
-    </section>
-  );
 }
 export default function SystemOverview({
   overview,
@@ -79,6 +54,7 @@ export default function SystemOverview({
           ? `已用 ${(disk.used / 1e9).toFixed(1)} / ${(disk.total / 1e9).toFixed(1)} GB`
           : "容量暂不可用"}
       />
+      <Link to="/disk" style={{fontSize:11,color:"var(--muted)"}}>分析本地目录 ›</Link>
       <section className="system-overview__group" aria-label="网络速度">
         <h3>网络</h3>
         <dl className="system-overview__fields">

@@ -1,7 +1,7 @@
 import { shortcutCommand } from '@/utils/shortcutCommand';
 import ResizableWorkspace from '@/components/ResizableWorkspace';
 import { useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { App, Checkbox, Modal, Segmented, InputNumber, Tabs } from 'paper-ink';
 import { IconPlus, IconCopy, IconServer, IconArrowUpRight, IconPlugConnectedX, IconFolder, IconPencil, IconTrash } from 'paper-ink/icons';
 import { useWorkspace } from '@/store/workspace';
@@ -12,6 +12,7 @@ import ShortcutPanel from '@/components/ShortcutPanel';
 import { ssh, sshTerminalTransport, type Credentials } from '@/services/ssh';
 import { terminalError } from '@/services/terminal';
 import { writeClipboard } from '@/services/clipboard';
+import MonitorPanel from './MonitorPanel';
 import FilePanel from './FilePanel';
 import RemoteEditor from './components/RemoteEditor';
 import { useRemoteEditors } from './components/RemoteEditor/useRemoteEditors';
@@ -34,7 +35,9 @@ export default function SSH() {
   const [hasSaved,setHasSaved]=useState(false);
   const temporaryCredentials=useRef(new Map<string,Credentials>());
   const editors=useRemoteEditors();
-  const [sideTab,setSideTab]=useState<'connections'|'files'|'shortcuts'>('connections');
+  const [sideTab,setSideTab]=useState<'connections'|'files'|'shortcuts'|'monitor'>('connections');
+  const [collapsed,setCollapsed]=useState(false);
+  const location=useLocation();
   const remoteSessions=sessions.filter(session=>session.serverId);
   const active=remoteSessions.find(session=>session.id===activeSession)??remoteSessions[0];
   const {message,modal}=App.useApp();
@@ -107,7 +110,7 @@ export default function SSH() {
         return <div className={`connection-item ${active?.serverId===server.id?'is-active':''}`} key={server.id}>
           <div className="connection-title"><IconServer size={16} stroke={1.5}/><strong title={server.name}>{server.name}</strong><IconAction label="复制 IP" aria-label={`复制 ${server.name} 的 IP`} icon={<IconCopy size={14}/>} onClick={()=>void writeClipboard(server.host).then(()=>message.success('IP 已复制')).catch(()=>message.error('复制失败，请重试'))}/>{connected&&<span className="connection-state"><span className="status-dot"/>已连接</span>}</div>
           <div className="connection-bottom"><span className="connection-address mono" title={`${server.user}@${server.host}:${server.port}`}>{server.user}@{server.host}:{server.port}</span><div className="inline-actions">
-            <IconAction label={connected?'断开连接':'连接'} aria-label={`${connected?'断开连接':'连接'} ${server.name}`} icon={connected?<IconPlugConnectedX size={15}/>:<IconArrowUpRight size={15}/>} loading={connecting===server.id||disconnecting===server.id} disabled={!!(connecting||disconnecting)} onClick={()=>void (connected?disconnect(server):connect(server))}/>
+            <IconAction className={connected?'danger-text':''} label={connected?'断开连接':'连接'} aria-label={`${connected?'断开连接':'连接'} ${server.name}`} icon={connected?<IconPlugConnectedX size={15}/>:<IconArrowUpRight size={15}/>} loading={connecting===server.id||disconnecting===server.id} disabled={!!(connecting||disconnecting)} onClick={()=>void (connected?disconnect(server):connect(server))}/>
             <IconAction label="编辑连接" aria-label={`编辑连接 ${server.name}`} icon={<IconPencil size={15}/>} onClick={()=>void openEditor(server)}/>
             <IconAction label="删除连接" aria-label={`删除连接 ${server.name}`} icon={<IconTrash size={15}/>} danger onClick={()=>remove(server)}/>
           </div></div>
@@ -127,10 +130,10 @@ export default function SSH() {
   const runShortcut=(shortcut:{name:string;command:string;directory:string})=>{if(!active)return;editors.setActiveId('');void sshTerminalTransport.write(active.id,shortcutCommand(shortcut)).catch(e=>message.error(terminalError(e)))};
   const runShortcutNew=(shortcut:{name:string;command:string;directory:string})=>{if(!active)return;editors.setActiveId('');addSession(createSession(shortcut.name,shortcut.directory||'~',shortcut.command,active.serverId))};
   return <div className="page ssh-page">
-    <ResizableWorkspace className="workbench-split" label="SSH 工具" sidebar={<aside className="ssh-sidebar" aria-label="SSH 工具">
-        <Tabs className="ssh-sidebar-tabs" size="small" activeKey={sideTab} onChange={key=>setSideTab(key as typeof sideTab)} tabBarExtraContent={sideTab==='connections'?<IconAction label="新增连接" icon={<IconPlus size={16}/>} onClick={()=>void openEditor()}/>:undefined} items={[{key:'connections',label:'连接',children:connections},{key:'files',label:'文件',children:files},{key:'shortcuts',label:'快捷指令',children:<ShortcutPanel embedded directoryPicker={false} context={active?`运行到：${active.name}`:'未连接'} runDisabledReason={!active||!active.running?'请先连接服务器':undefined} newRunDisabledReason={!active||!active.running?'请先连接服务器':undefined} onRun={active?runShortcut:undefined} onRunNew={active?runShortcutNew:undefined}/>}]}/>
+    <ResizableWorkspace onCollapsedChange={setCollapsed} className="workbench-split" label="SSH 工具" sidebar={<aside className="ssh-sidebar" aria-label="SSH 工具">
+        <Tabs className="ssh-sidebar-tabs" size="small" activeKey={sideTab} onChange={key=>setSideTab(key as typeof sideTab)} tabBarExtraContent={sideTab==='connections'?<IconAction label="新增连接" icon={<IconPlus size={16}/>} onClick={()=>void openEditor()}/>:undefined} items={[{key:'connections',label:'连接',children:connections},{key:'files',label:'文件',children:files},{key:'shortcuts',label:'快捷指令',children:<ShortcutPanel embedded directoryPicker={false} context={active?`运行到：${active.name}`:'未连接'} runDisabledReason={!active||!active.running?'请先连接服务器':undefined} newRunDisabledReason={!active||!active.running?'请先连接服务器':undefined} onRun={active?runShortcut:undefined} onRunNew={active?runShortcutNew:undefined}/>},{key:'monitor',label:'监控',children:<MonitorPanel key={active?.id} serverId={active?.serverId} name={servers.find(s=>s.id===active?.serverId)?.name??active?.name} running={!!active?.running} visible={sideTab==='monitor'&&!collapsed&&location.pathname==='/ssh'}/>}]}/>
       </aside>}>
-      {remoteSessions.length?<TerminalPane transport={sshTerminalTransport} sessions={remoteSessions} activeId={activeSession}/>:<div className="ssh-terminal-placeholder"><Empty title="选择右侧连接开始" description="连接后在这里使用远程终端。" icon={<IconServer size={28} stroke={1.2}/>}/></div>}
+      {remoteSessions.length?<TerminalPane transport={sshTerminalTransport} sessions={remoteSessions} activeId={activeSession} reconnecting={!!(connecting||disconnecting)} onReconnect={session=>{const server=servers.find(server=>server.id===session.serverId);if(server)void connect(server);else message.info('连接配置已删除，请重新添加服务器')}}/>:<div className="ssh-terminal-placeholder"><Empty title="选择右侧连接开始" description="连接后在这里使用远程终端。" icon={<IconServer size={28} stroke={1.2}/>}/></div>}
     </ResizableWorkspace>
     {editors.documents.map(doc=><Modal key={doc.id} open={editors.activeId===doc.id} title={`${doc.path.split('/').pop()}${doc.content!==doc.baseline?' •':''}`} centered width={800} footer={null} keyboard={false} maskClosable={false} closable={!doc.saving} rootClassName="remote-file-modal" onCancel={()=>void editors.close(doc.id)}>
       <RemoteEditor doc={doc} active={editors.activeId===doc.id} onChange={content=>editors.update(doc.id,{content})} onSave={()=>void editors.save(doc.id)} onReload={()=>void editors.reload(doc.id)} onDownload={()=>void (async()=>{try{const name=doc.path.split('/').pop()!;const local=await ssh.pickDownload(name);if(local)await ssh.transfer(doc.serverId,crypto.randomUUID(),local,doc.path,false,true,()=>{});}catch(error){message.error(terminalError(error))}})()}/>

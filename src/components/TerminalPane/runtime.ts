@@ -44,6 +44,7 @@ export function getRuntime(session:Session,transport:TerminalTransport):Runtime{
       const length=typeof bytes==='string'?new TextEncoder().encode(bytes).length:bytes.length;
       terminal.write(bytes,()=>{if(!runtime.disposed)void transport.ack?.(session.id,length).catch(()=>{})});
     }else if(event.kind==='exit'){
+      if(runtime.status==='error')return; // Preserve the actionable disconnect reason during cleanup.
       update('exited',`会话已结束${event.code!==undefined&&event.code!==null?` · 退出码 ${event.code}`:''}`);
     }else if(event.kind==='error')update('error',String(event.data??'终端连接失败'));
   }).then(async()=>{
