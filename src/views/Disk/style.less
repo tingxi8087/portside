@@ -42,7 +42,7 @@
   max-width: 240px;
   overflow: hidden;
 }
-.disk-body nav .pi-button + .pi-button::before {
+.disk-body nav .disk-crumb + .disk-crumb::before {
   content: "/";
   color: var(--muted);
   margin-right: 4px;
@@ -187,15 +187,25 @@
   background: var(--muted);
   animation: disk-scan 1.8s linear infinite;
 }
+.disk-header {
+  position: relative;
+  flex: none;
+  --disk-tip-width: min(28%, 310px);
+}
+.disk-header .toolbar,
+.disk-header .disk-volume {
+  padding-right: calc(var(--disk-tip-width) + 16px);
+}
 .disk-tip {
   position: absolute;
-  top: 8px;
+  top: 50%;
+  transform: translateY(-50%);
   right: 8px;
   z-index: 1;
   pointer-events: none;
-  max-width: min(310px, calc(100% - 16px));
+  width: var(--disk-tip-width);
   box-sizing: border-box;
-  padding: 10px 12px;
+  padding: 4px 8px;
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--line);
@@ -203,8 +213,13 @@
   box-shadow: 0 3px 12px #0002;
   font-size: 11px;
   display: grid;
-  gap: 4px;
-  overflow-wrap: anywhere;
+  gap: 1px;
+  line-height: 1.25;
+}
+.disk-tip > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .disk-tip small {
   opacity: 0.8;

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useBlocker, useLocation } from "react-router-dom";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { App, Modal } from "paper-ink";
 import {
+  IconArrowLeft,
   IconArrowUpRight,
   IconCopy,
   IconFile,
@@ -21,7 +22,7 @@ import {
   type Volume,
 } from "@/services/disk";
 import { writeClipboard } from "@/services/clipboard";
-import Treemap, { bytes } from "./Treemap";
+import Treemap, { bytes, mapEntries } from "./Treemap";
 import "./style.less";
 
 type Crumb = { id: number; name: string };
@@ -61,6 +62,12 @@ export default function Disk() {
   const ready = isTauri();
   const dir = trail.at(-1)?.id ?? 0;
   const scanning = !!job && (!progress || progress.phase === "scanning");
+  const tipId = useId();
+  const items = useMemo(
+    () => listing ? mapEntries(listing.entries, listing.size, scanning) : [],
+    [listing, scanning],
+  );
+  const active = items.find((item) => item.id === hover);
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
       !!owner.current &&
@@ -290,45 +297,62 @@ export default function Disk() {
           : "扫描完成";
   return (
     <div className="page disk-page">
-      <div className="toolbar">
-        <Button
-          size="small"
-          icon={<IconFolder size={15} />}
-          disabled={scanning || !ready || clearing}
-          onClick={() => void pick()}
-        >
-          选择目录
-        </Button>
-        <Button
-          size="small"
-          disabled={!ready || clearing}
-          onClick={() => void (scanning ? control("stop") : start())}
-        >
-          {scanning ? "停止扫描" : job ? "重新扫描" : "扫描"}
-        </Button>
-        {progress?.phase === "watching" && (
+      <header className="disk-header">
+        <div className="toolbar">
           <Button
             size="small"
-            type="text"
-            onClick={() => void control("pause")}
+            icon={<IconFolder size={15} />}
+            disabled={scanning || !ready || clearing}
+            onClick={() => void pick()}
           >
-            {paused ? "继续更新" : "暂停更新"}
+            选择目录
           </Button>
-        )}
-        <span className="disk-root mono" title={root}>
-          {root}
-        </span>
-      </div>
-      {volume && (
-        <div className="disk-volume">
-          <strong>所在磁盘</strong>
-          <progress value={volume.used} max={volume.total} />
-          <span>
-            已用 {bytes(volume.used)} / 总计 {bytes(volume.total)}
+          <Button
+            size="small"
+            disabled={!ready || clearing}
+            onClick={() => void (scanning ? control("stop") : start())}
+          >
+            {scanning ? "停止扫描" : job ? "重新扫描" : "扫描"}
+          </Button>
+          {progress?.phase === "watching" && (
+            <Button
+              size="small"
+              type="text"
+              onClick={() => void control("pause")}
+            >
+              {paused ? "继续更新" : "暂停更新"}
+            </Button>
+          )}
+          <span className="disk-root mono" title={root}>
+            {root}
           </span>
-          <span>可用 {bytes(volume.available)}</span>
         </div>
-      )}
+        {volume && (
+          <div className="disk-volume">
+            <strong>所在磁盘</strong>
+            <progress value={volume.used} max={volume.total} />
+            <span>
+              已用 {bytes(volume.used)} / 总计 {bytes(volume.total)}
+            </span>
+            <span>可用 {bytes(volume.available)}</span>
+          </div>
+        )}
+        {listing && active && (
+          <div className="disk-tip" role="tooltip" id={tipId}>
+            <strong>{active.name}</strong>
+            <small>
+              {active.id < 0
+                ? "其余项目合计"
+                : listing.path.replace(/\/$/, "") + "/" + active.name}
+            </small>
+            <span>
+              {bytes(active.size)} · 占当前目录{" "}
+              {((active.size / listing.size) * 100).toFixed(1)}%
+              {scanning ? " · 统计中" : ""}
+            </span>
+          </div>
+        )}
+      </header>
       <ResizableWorkspace
         label="容量排行"
         sidebar={
@@ -384,10 +408,17 @@ export default function Disk() {
           {job ? (
             <>
               <nav aria-label="目录路径">
+                <IconAction
+                  label="返回上一级目录"
+                  icon={<IconArrowLeft size={15} />}
+                  disabled={trail.length < 2}
+                  onClick={() => browse(trail.slice(0, -1))}
+                />
                 {trail.map((item, i) => (
                   <Button
                     type="text"
                     size="small"
+                    className="disk-crumb"
                     key={item.id}
                     title={item.name}
                     disabled={i === trail.length - 1}
@@ -401,10 +432,8 @@ export default function Disk() {
                 <Treemap
                   key={dir}
                   origin={origin}
-                  path={listing.path}
-                  scanning={scanning}
-                  entries={listing.entries}
-                  total={listing.size}
+                  tipId={tipId}
+                  items={items}
                   selected={selectedId}
                   hovered={hover}
                   onHover={setHover}

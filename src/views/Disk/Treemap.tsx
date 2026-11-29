@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DiskEntry } from "@/services/disk";
 
 export function bytes(value: number) {
@@ -41,26 +41,31 @@ export function layout(
   ];
 }
 
+export function mapEntries(entries: DiskEntry[], total: number, scanning: boolean) {
+  const items = entries.slice(0, 48).filter((entry) => entry.size > 0);
+  if (scanning) items.sort((a, b) => a.id - b.id);
+  const rest = total - items.reduce((sum, entry) => sum + entry.size, 0);
+  if (rest > 0)
+    items.push({ id: -1, name: "其他项目", directory: false, size: rest });
+  return items;
+}
+
 export default function Treemap({
-  entries,
-  total,
+  items,
+  tipId,
   selected,
-  path,
   origin,
-  scanning,
   onContextMenu,
   hovered,
   onHover,
   onOpen,
 }: {
-  path: string;
+  tipId: string;
   origin: string;
-  scanning: boolean;
   onContextMenu: (event: React.MouseEvent, entry: DiskEntry) => void;
   hovered?: number;
   onHover: (id?: number) => void;
-  entries: DiskEntry[];
-  total: number;
+  items: DiskEntry[];
   selected?: number;
   onOpen: (entry: DiskEntry, origin: string) => void;
 }) {
@@ -73,13 +78,6 @@ export default function Treemap({
     observer.observe(ref.current!);
     return () => observer.disconnect();
   }, []);
-  const items = entries.slice(0, 48).filter((entry) => entry.size > 0);
-  if (scanning) items.sort((a, b) => a.id - b.id);
-  const rest = total - items.reduce((sum, entry) => sum + entry.size, 0);
-  if (rest > 0)
-    items.push({ id: -1, name: "其他项目", directory: false, size: rest });
-  const tipId = useId();
-  const active = items.find((item) => item.id === hovered);
   return (
     <div
       className="disk-map"
@@ -120,21 +118,6 @@ export default function Treemap({
           </button>
         );
       })}
-      {active && (
-        <div className="disk-tip" role="tooltip" id={tipId}>
-          <strong>{active.name}</strong>
-          <small>
-            {active.id < 0
-              ? "其余项目合计"
-              : path.replace(/\/$/, "") + "/" + active.name}
-          </small>
-          <span>
-            {bytes(active.size)} · 占当前目录{" "}
-            {((active.size / total) * 100).toFixed(1)}%
-            {scanning ? " · 统计中" : ""}
-          </span>
-        </div>
-      )}
     </div>
   );
 }
