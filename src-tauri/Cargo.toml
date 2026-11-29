@@ -26,3 +26,4 @@ rfd = "0.15"
 arboard = "3"
 tauri-plugin-autostart = "2"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system", "network"] }
+notify = "8.2"

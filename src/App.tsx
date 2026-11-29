@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { normalizeMetrics, updateFloating } from '@/services/floating';
-import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { createHashRouter, RouterProvider, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { App as InkApp, ConfigProvider, Modal, Tabs, Button, Input } from 'paper-ink';
 import { IconDatabase, IconPlugConnected, IconActivity, IconTerminal2, IconServer, IconSettings, IconCommand, IconSearch, IconBolt, IconPlus, IconChevronRight } from 'paper-ink/icons';
 import { useWorkspace } from '@/store/workspace';
@@ -63,6 +63,7 @@ function Shell() {
     <Modal open={palette} onCancel={()=>setPalette(false)} width={540} footer={null} title={null} rootClassName="command-modal"><div className="command-search"><Input prefix={<IconSearch size={18}/>} autoFocus aria-label="搜索快速操作" placeholder="搜索页面、连接或快捷指令…" value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&actions[0]){actions[0].run();setPalette(false)}}}/></div><div className="command-results">{actions.map(({key,label,detail,Icon,run})=><Button type="text" size="small" styles={{content:{display:'contents'}}} key={key} onClick={()=>{run();setPalette(false)}}><Icon size={18}/><span><strong>{label}</strong><small>{detail}</small></span><IconChevronRight size={15}/></Button>)}{!actions.length&&<p className="muted command-empty">没有匹配的操作</p>}</div></Modal>
   </div>;
 }
+const router=createHashRouter([{path:'*',element:<Shell/>}]);
 export default function App() {
   const [hydrated,setHydrated]=useState(useWorkspace.persist.hasHydrated());
   const [startupError,setStartupError]=useState(lastConfigError);
@@ -89,5 +90,5 @@ export default function App() {
     font:{size:13,family:'"Avenir Next", "PingFang SC", sans-serif'},
     radius:{control:6},control:{height:{middle:32,small:26}},
     color:{...palette,primary:monochrome,success:monochrome,info:monochrome,link:{default:ink,hover:ink,active:ink}},
-  }}}><InkApp><HashRouter future={{v7_startTransition:true,v7_relativeSplatPath:true}}><Shell/></HashRouter></InkApp></ConfigProvider>;
+  }}}><InkApp><RouterProvider router={router} future={{v7_startTransition:true}}/></InkApp></ConfigProvider>;
 }

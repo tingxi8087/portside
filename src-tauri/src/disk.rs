@@ -1,250 +1,300 @@
-//! Local, metadata-only directory snapshots. Keep the tree native and page its children to the view.
+//! One visible analysis owns its tree, scanner and filesystem subscription.
+mod read;
+mod tree;
+use notify::{Event, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::{
-    collections::HashSet,
-    ffi::OsString,
+    collections::{HashSet, VecDeque},
+    ffi::CString,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
 };
-use tauri::ipc::Channel;
+use tree::{Tree, View};
 
 #[derive(Default)]
-pub struct DiskState(Mutex<State>);
+struct Control {
+    stop: bool,
+    hidden: bool,
+    manual: bool,
+    dirty: HashSet<PathBuf>,
+    resync: bool,
+}
 #[derive(Default)]
-struct State {
-    job: Option<(String, Arc<AtomicBool>)>,
-    snapshot: Option<(String, Tree)>,
+struct Gate {
+    control: Mutex<Control>,
+    wake: Condvar,
 }
-struct Node {
-    name: OsString,
-    size: u64,
-    directory: bool,
-    children: Vec<usize>,
-    parent: usize,
+impl Gate {
+    fn runnable(&self) -> bool {
+        let c = self.control.lock().unwrap();
+        let c = self
+            .wake
+            .wait_while(c, |c| (c.hidden || c.manual) && !c.stop)
+            .unwrap();
+        !c.stop
+    }
+    fn stop(&self) {
+        self.control.lock().unwrap().stop = true;
+        self.wake.notify_all()
+    }
 }
-struct Tree {
-    root: PathBuf,
-    nodes: Vec<Node>,
+struct Job {
+    id: String,
+    tree: Arc<Mutex<Tree>>,
+    gate: Arc<Gate>,
+    worker: Option<thread::JoinHandle<()>>,
 }
-#[derive(Clone, Default, Serialize)]
-pub struct Progress {
-    files: u64,
-    bytes: u64,
-    skipped: u64,
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.gate.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
-#[derive(Serialize)]
-pub struct Entry {
-    id: usize,
-    name: String,
-    size: u64,
-    directory: bool,
-}
-#[derive(Serialize)]
-pub struct Listing {
-    path: String,
-    size: u64,
-    count: usize,
-    entries: Vec<Entry>,
-}
+#[derive(Default)]
+pub struct DiskState(Mutex<Option<Job>>);
 
-impl Tree {
-    fn path(&self, mut id: usize) -> Result<PathBuf, String> {
-        let mut names = Vec::new();
-        while id != 0 {
-            let node = self.nodes.get(id).ok_or("项目不存在")?;
-            names.push(&node.name);
-            id = node.parent;
-        }
-        let mut path = self.root.clone();
-        path.extend(names.into_iter().rev());
-        Ok(path)
-    }
-    fn listing(&self, id: usize, offset: usize) -> Result<Listing, String> {
-        let path = self.path(id)?;
-        let node = &self.nodes[id];
-        let entries = node
-            .children
-            .iter()
-            .skip(offset)
-            .take(200)
-            .map(|&id| {
-                let n = &self.nodes[id];
-                Entry {
-                    id,
-                    name: n.name.to_string_lossy().into_owned(),
-                    size: n.size,
-                    directory: n.directory,
-                }
-            })
-            .collect();
-        Ok(Listing {
-            path: path.display().to_string(),
-            size: node.size,
-            count: node.children.len(),
-            entries,
-        })
-    }
-}
-
-fn scan(
-    root: PathBuf,
-    stop: &AtomicBool,
-    mut report: impl FnMut(&Progress),
-) -> Result<(Tree, Progress), String> {
-    let metadata = fs::metadata(&root).map_err(|e| e.to_string())?;
-    let device = metadata.dev();
-    let mut tree = Tree {
-        root: root.clone(),
-        nodes: vec![Node {
-            name: OsString::new(),
-            size: 0,
-            directory: true,
-            children: vec![],
-            parent: 0,
-        }],
-    };
-    let mut pending = vec![(0, root)];
-    let mut linked = HashSet::new();
-    let mut progress = Progress::default();
-    let mut last = Instant::now();
-    while let Some((parent, path)) = pending.pop() {
-        if stop.load(Ordering::Relaxed) {
-            return Err("已停止扫描".into());
-        }
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(e) if parent == 0 => return Err(e.to_string()),
-            Err(_) => {
-                progress.skipped += 1;
-                continue;
-            }
-        };
-        for item in entries {
-            if stop.load(Ordering::Relaxed) {
-                return Err("已停止扫描".into());
-            }
-            if last.elapsed() >= Duration::from_millis(200) {
-                report(&progress);
-                last = Instant::now();
-            }
-            let Ok(item) = item else {
-                progress.skipped += 1;
-                continue;
-            };
-            let path = item.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                progress.skipped += 1;
-                continue;
-            };
-            if meta.dev() != device {
-                progress.skipped += 1;
-                continue;
-            }
-            let directory = meta.is_dir();
-            let id = tree.nodes.len();
-            let mut size = 0;
-            if directory {
-                pending.push((id, path))
-            } else {
-                progress.files += 1;
-                if meta.nlink() <= 1 || linked.insert(meta.ino()) {
-                    size = meta.blocks() * 512
-                }
-                progress.bytes += size;
-            }
-            tree.nodes.push(Node {
-                name: item.file_name(),
-                size,
-                directory,
-                children: vec![],
-                parent,
-            });
-            tree.nodes[parent].children.push(id);
-        }
-    }
-    // Parents always precede children. Aggregate and sort each directory once.
-    for id in (0..tree.nodes.len()).rev() {
-        if stop.load(Ordering::Relaxed) {
-            return Err("已停止扫描".into());
-        }
-        let mut children = std::mem::take(&mut tree.nodes[id].children);
-        children.sort_unstable_by(|&a, &b| {
-            tree.nodes[b]
-                .size
-                .cmp(&tree.nodes[a].size)
-                .then_with(|| tree.nodes[a].name.cmp(&tree.nodes[b].name))
-        });
-        tree.nodes[id].children = children;
-        if id != 0 {
-            let parent = tree.nodes[id].parent;
-            tree.nodes[parent].size += tree.nodes[id].size;
-        }
-    }
-    Ok((tree, progress))
-}
-
-#[tauri::command]
-pub async fn disk_scan(
-    state: tauri::State<'_, DiskState>,
-    job: String,
-    path: String,
-    progress: Channel<Progress>,
-) -> Result<Progress, String> {
-    let root = if path == "~" {
+fn root_path(path: String) -> Result<PathBuf, String> {
+    let p = if path == "~" {
         PathBuf::from(std::env::var_os("HOME").ok_or("无法读取主目录")?)
     } else {
         PathBuf::from(path)
     };
-    if !root.is_absolute() {
+    if !p.is_absolute() {
         return Err("请选择本地目录".into());
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let mut state = state.0.lock().map_err(|e| e.to_string())?;
-        if state.job.is_some() {
-            return Err("已有扫描正在进行".into());
-        }
-        state.job = Some((job.clone(), stop.clone()));
-    }
-    let worker_stop = stop.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        scan(root, &worker_stop, |p| {
-            let _ = progress.send(p.clone());
-        })
-    })
-    .await;
-    let mut state = state.0.lock().map_err(|e| e.to_string())?;
-    state.job = None;
-    if stop.load(Ordering::Relaxed) {
-        return Err("已停止扫描".into());
-    }
-    let (tree, summary) = result.map_err(|e| e.to_string())??;
-    state.snapshot = Some((job, tree));
-    Ok(summary)
+    Ok(p)
 }
-#[tauri::command]
-pub fn disk_stop(state: tauri::State<DiskState>, job: String) {
-    if let Ok(state) = state.0.lock() {
-        if let Some((id, stop)) = &state.job {
-            if id == &job {
-                stop.store(true, Ordering::Relaxed)
+
+fn observe(root: &Path, gate: &Arc<Gate>) -> notify::Result<notify::RecommendedWatcher> {
+    let gate = gate.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        let mut c = gate.control.lock().unwrap();
+        if c.stop {
+            return;
+        }
+        match event {
+            Ok(event) if !event.need_rescan() => {
+                if !c.resync {
+                    c.dirty.extend(event.paths);
+                    if c.dirty.len() > 4096 {
+                        c.dirty.clear();
+                        c.resync = true
+                    }
+                }
+            }
+            _ => {
+                c.resync = true;
+                c.dirty.clear()
+            }
+        }
+        gate.wake.notify_all();
+    })?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
+fn backing_mounts(root: &Path, parent: &Path, name: &std::ffi::OsStr) -> bool {
+    root == Path::new("/") && parent == Path::new("/System") && name == "Volumes"
+}
+
+fn visit(
+    tree: &Mutex<Tree>,
+    gate: &Gate,
+    device: u64,
+    queue: &mut VecDeque<(usize, bool)>,
+    initial: bool,
+) -> Result<(), String> {
+    while let Some((id, deep)) = queue.pop_front() {
+        if !gate.runnable() {
+            break;
+        }
+        let (path, mut stale) = {
+            let mut t = tree.lock().unwrap();
+            let Some(path) = t.path(id) else { continue };
+            t.current = path.clone();
+            (path, if initial { None } else { t.child_ids(id) })
+        };
+        // The merged startup namespace already exposes Data through firmlinks
+        // such as /Users. Its backing mount would count the same files twice.
+        let result = read::entries(&path, |batch, skipped| {
+            if !gate.runnable() {
+                return false;
+            }
+            let mut t = tree.lock().unwrap();
+            t.skipped += skipped;
+            for item in batch {
+                if item.dev != device || backing_mounts(&t.root, &path, &item.name) {
+                    t.skipped += 1;
+                    continue;
+                }
+                let dir = item.dir;
+                let (child, new) = t.put(id, item);
+                if let Some(stale) = stale.as_mut() {
+                    stale.remove(&child);
+                }
+                if new || deep && dir {
+                    queue.push_back((child, deep))
+                }
+            }
+            t.revision += 1;
+            true
+        });
+        if !gate.runnable() {
+            break;
+        }
+        let mut t = tree.lock().unwrap();
+        match result {
+            Err(e) if id == 0 => return Err(e.to_string()),
+            Err(_) => t.skipped += 1,
+            Ok(()) => {
+                if let Some(stale) = stale {
+                    for child in stale {
+                        t.remove(child)
+                    }
+                    t.revision += 1
+                }
             }
         }
     }
+    Ok(())
 }
-impl State {
-    fn tree(&self, job: &str) -> Result<&Tree, String> {
-        self.snapshot
-            .as_ref()
-            .filter(|(id, _)| id == job)
-            .map(|(_, tree)| tree)
-            .ok_or_else(|| "扫描结果已更新".into())
+
+fn work(tree: &Mutex<Tree>, gate: &Arc<Gate>) -> Result<(), String> {
+    let root = fs::canonicalize(&tree.lock().unwrap().root).map_err(|e| e.to_string())?;
+    let device = fs::metadata(&root).map_err(|e| e.to_string())?.dev() as u64;
+    tree.lock().unwrap().root = root.clone();
+    let watcher = observe(&root, gate);
+    visit(tree, gate, device, &mut VecDeque::from([(0, false)]), true)?;
+    if let Err(e) = &watcher {
+        tree.lock().unwrap().warning = format!("自动更新不可用：{e}");
+    }
+    {
+        let mut t = tree.lock().unwrap();
+        t.phase = if gate.control.lock().unwrap().stop {
+            "scanning"
+        } else if watcher.is_err() {
+            "complete"
+        } else {
+            "watching"
+        };
+    }
+    if watcher.is_err() {
+        return Ok(());
+    }
+    loop {
+        let c = gate.control.lock().unwrap();
+        let mut c = gate
+            .wake
+            .wait_while(c, |c| {
+                !c.stop && (c.hidden || c.manual || (!c.resync && c.dirty.is_empty()))
+            })
+            .unwrap();
+        if c.stop {
+            break;
+        }
+        // Coalesce short bursts; release the lock so cancellation can wake immediately.
+        (c, _) = gate
+            .wake
+            .wait_timeout_while(c, Duration::from_millis(350), |c| {
+                !c.stop && !c.hidden && !c.manual
+            })
+            .unwrap();
+        if c.stop {
+            break;
+        }
+        if c.hidden || c.manual {
+            continue;
+        }
+        let deep = std::mem::take(&mut c.resync);
+        let dirty = std::mem::take(&mut c.dirty);
+        drop(c);
+        let mut dirs = HashSet::new();
+        {
+            let t = tree.lock().unwrap();
+            if deep {
+                dirs.insert(0);
+            } else {
+                for p in dirty {
+                    // Reconcile the closest known parent to handle creations and renames.
+                    for parent in p.parent().into_iter().flat_map(Path::ancestors) {
+                        if let Some(id) = t.lookup(parent) {
+                            if t.is_directory(id) {
+                                dirs.insert(id);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(id) = t.lookup(&p) {
+                        if t.is_directory(id) {
+                            dirs.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        visit(
+            tree,
+            gate,
+            device,
+            &mut dirs.into_iter().map(|id| (id, deep)).collect(),
+            false,
+        )?;
+    }
+    drop(watcher);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn disk_scan(state: tauri::State<DiskState>, job: String, path: String) -> Result<(), String> {
+    let root = root_path(path)?;
+    let mut s = state.0.lock().unwrap();
+    if s.is_some() {
+        return Err("请先结束当前分析".into());
+    }
+    let tree = Arc::new(Mutex::new(Tree::new(root)));
+    let gate = Arc::new(Gate::default());
+    let t = tree.clone();
+    let g = gate.clone();
+    let worker = thread::spawn(move || {
+        let result = work(&t, &g);
+        if g.control.lock().unwrap().stop {
+            t.lock().unwrap().phase = "partial";
+        } else if let Err(e) = result {
+            let mut t = t.lock().unwrap();
+            t.phase = "error";
+            t.warning = e
+        }
+    });
+    *s = Some(Job {
+        id: job,
+        tree,
+        gate,
+        worker: Some(worker),
+    });
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    phase: &'static str,
+    current: String,
+    files: u64,
+    bytes: u64,
+    skipped: u64,
+    warning: String,
+    revision: u64,
+    view: Option<View>,
+}
+impl DiskState {
+    fn with<T>(&self, id: &str, f: impl FnOnce(&Job) -> T) -> Result<T, String> {
+        let s = self.0.lock().unwrap();
+        Ok(f(s.as_ref().filter(|j| j.id == id).ok_or("分析已结束")?))
     }
 }
 #[tauri::command]
@@ -252,15 +302,104 @@ pub fn disk_list(
     state: tauri::State<DiskState>,
     job: String,
     id: usize,
-    offset: usize,
-) -> Result<Listing, String> {
-    state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .tree(&job)?
-        .listing(id, offset)
+    limit: usize,
+    revision: Option<u64>,
+) -> Result<Snapshot, String> {
+    state.with(&job, |j| {
+        let t = j.tree.lock().unwrap();
+        Snapshot {
+            phase: t.phase,
+            current: t.current.display().to_string(),
+            files: t.files,
+            bytes: t.bytes(),
+            skipped: t.skipped,
+            warning: t.warning.clone(),
+            revision: t.revision,
+            view: (revision != Some(t.revision)).then(|| t.view(id, limit)),
+        }
+    })
 }
+#[tauri::command]
+pub fn disk_control(
+    state: tauri::State<DiskState>,
+    job: String,
+    hidden: Option<bool>,
+    paused: Option<bool>,
+    stop: Option<bool>,
+) -> Result<(), String> {
+    state.with(&job, |j| {
+        let mut c = j.gate.control.lock().unwrap();
+        if let Some(v) = hidden {
+            c.hidden = v
+        }
+        if let Some(v) = paused {
+            c.manual = v
+        }
+        if stop == Some(true) {
+            c.stop = true
+        }
+        drop(c);
+        j.gate.wake.notify_all();
+    })
+}
+#[tauri::command]
+pub async fn disk_clear(state: tauri::State<'_, DiskState>, job: String) -> Result<(), String> {
+    let old = {
+        let mut s = state.0.lock().unwrap();
+        if s.as_ref().is_some_and(|j| j.id == job) {
+            s.take()
+        } else {
+            None
+        }
+    };
+    if let Some(job) = old {
+        job.gate.stop();
+        tauri::async_runtime::spawn_blocking(move || drop(job))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    Ok(())
+}
+#[derive(Serialize)]
+pub struct Volume {
+    total: u64,
+    used: u64,
+    available: u64,
+}
+#[tauri::command]
+pub async fn disk_volume(path: String) -> Result<Volume, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path =
+            CString::new(root_path(path)?.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let s = unsafe { stat.assume_init() };
+        let block = s.f_bsize as u64;
+        Ok(Volume {
+            total: s.f_blocks * block,
+            used: s.f_blocks.saturating_sub(s.f_bavail) * block,
+            available: s.f_bavail * block,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn disk_entry_path(
+    state: tauri::State<DiskState>,
+    job: String,
+    id: usize,
+) -> Result<String, String> {
+    let path = state
+        .with(&job, |j| j.tree.lock().unwrap().path(id))?
+        .ok_or("项目已移除")?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| "此路径无法准确复制为文本".into())
+}
+
 #[tauri::command]
 pub async fn disk_reveal(
     state: tauri::State<'_, DiskState>,
@@ -268,14 +407,11 @@ pub async fn disk_reveal(
     id: usize,
 ) -> Result<(), String> {
     let path = state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .tree(&job)?
-        .path(id)?;
+        .with(&job, |j| j.tree.lock().unwrap().path(id))?
+        .ok_or("项目已移除")?;
     tauri::async_runtime::spawn_blocking(move || {
         fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        let status = std::process::Command::new(Path::new("/usr/bin/open"))
+        let status = std::process::Command::new("/usr/bin/open")
             .arg("-R")
             .arg(path)
             .status()
@@ -291,40 +427,4 @@ pub async fn disk_reveal(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn scan_and_browse_cached_tree() {
-        let root = std::env::temp_dir().join(format!("portside-disk-test-{}", std::process::id()));
-        fs::create_dir_all(root.join("folder")).unwrap();
-        let file = root.join("folder").join("测试 document");
-        fs::write(&file, vec![1; 8192]).unwrap();
-        fs::hard_link(&file, root.join("folder/alias")).unwrap();
-        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
-        let expected = fs::metadata(&file).unwrap().blocks() * 512
-            + fs::symlink_metadata(root.join("loop")).unwrap().blocks() * 512;
-        let (tree, summary) = scan(root.clone(), &AtomicBool::new(false), |_| {}).unwrap();
-        let top = tree.listing(0, 0).unwrap();
-        assert_eq!(summary.bytes, expected);
-        assert_eq!(summary.files, 3);
-        assert_eq!(top.size, expected);
-        assert_eq!(top.entries[0].name, "folder");
-        let folder = tree.listing(top.entries[0].id, 0).unwrap();
-        assert_eq!(folder.count, 2);
-        assert_eq!(
-            tree.path(
-                folder
-                    .entries
-                    .iter()
-                    .find(|n| n.name == "测试 document")
-                    .unwrap()
-                    .id
-            )
-            .unwrap(),
-            file
-        );
-        assert_eq!(tree.listing(0, 1).unwrap().entries.len(), 1);
-        assert!(scan(root.clone(), &AtomicBool::new(true), |_| {}).is_err());
-        fs::remove_dir_all(root).unwrap();
-    }
-}
+mod tests;

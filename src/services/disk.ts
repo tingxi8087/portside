@@ -1,17 +1,43 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { invoke } from "@tauri-apps/api/core";
 
-export type DiskProgress = { files: number; bytes: number; skipped: number };
-export type DiskEntry = { id: number; name: string; size: number; directory: boolean };
-export type Listing = { path: string; size: number; count: number; entries: DiskEntry[] };
-
+export type DiskEntry = {
+  id: number;
+  name: string;
+  size: number;
+  directory: boolean;
+};
+export type Listing = {
+  id: number;
+  path: string;
+  size: number;
+  count: number;
+  entries: DiskEntry[];
+};
+export type Phase = "scanning" | "partial" | "watching" | "complete" | "error";
+export type Snapshot = {
+  phase: Phase;
+  current: string;
+  files: number;
+  bytes: number;
+  skipped: number;
+  warning: string;
+  revision: number;
+  view: Listing | null;
+};
+export type Volume = { total: number; used: number; available: number };
 export const disk = {
-  pick: () => invoke<string | null>('pick_directory'),
-  scan(job: string, path: string, update: (value: DiskProgress) => void) {
-    const progress = new Channel<DiskProgress>();
-    progress.onmessage = update;
-    return invoke<DiskProgress>('disk_scan', {job, path, progress});
-  },
-  stop: (job: string) => invoke<void>('disk_stop', {job}),
-  list: (job: string, id: number, offset = 0) => invoke<Listing>('disk_list', {job, id, offset}),
-  reveal: (job: string, id: number) => invoke<void>('disk_reveal', {job, id}),
+  pick: () => invoke<string | null>("pick_directory"),
+  volume: (path: string) => invoke<Volume>("disk_volume", { path }),
+  start: (job: string, path: string) =>
+    invoke<void>("disk_scan", { job, path }),
+  control: (
+    job: string,
+    options: { paused?: boolean; stop?: boolean; hidden?: boolean },
+  ) => invoke<void>("disk_control", { job, ...options }),
+  clear: (job: string) => invoke<void>("disk_clear", { job }),
+  list: (job: string, id: number, limit: number, revision: number | null) =>
+    invoke<Snapshot>("disk_list", { job, id, limit, revision }),
+  path: (job: string, id: number) =>
+    invoke<string>("disk_entry_path", { job, id }),
+  reveal: (job: string, id: number) => invoke<void>("disk_reveal", { job, id }),
 };

@@ -1,93 +1,530 @@
-import { useRef, useState } from 'react';
-import { isTauri } from '@tauri-apps/api/core';
-import { App } from 'paper-ink';
-import { IconArrowUpRight, IconCopy, IconFile, IconFolder } from 'paper-ink/icons';
-import ResizableWorkspace from '@/components/ResizableWorkspace';
-import { Button, Empty, IconAction } from '@/components/UI';
-import { disk, type DiskEntry, type DiskProgress, type Listing } from '@/services/disk';
-import { writeClipboard } from '@/services/clipboard';
-import Treemap, { bytes } from './Treemap';
-import './style.less';
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useBlocker, useLocation } from "react-router-dom";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { App, Modal } from "paper-ink";
+import {
+  IconArrowUpRight,
+  IconCopy,
+  IconFile,
+  IconFolder,
+} from "paper-ink/icons";
+import RowContextMenu from "@/components/RowContextMenu";
+import { quoteShellArgument } from "@/utils/shortcutCommand";
+import ResizableWorkspace from "@/components/ResizableWorkspace";
+import { Button, Empty, IconAction } from "@/components/UI";
+import {
+  disk,
+  type DiskEntry,
+  type Listing,
+  type Snapshot,
+  type Volume,
+} from "@/services/disk";
+import { writeClipboard } from "@/services/clipboard";
+import Treemap, { bytes } from "./Treemap";
+import "./style.less";
 
-type Crumb = {id:number;name:string};
+type Crumb = { id: number; name: string };
 export default function Disk() {
-  const {message}=App.useApp();
-  const [root,setRoot]=useState('~');
-  const [job,setJob]=useState('');
-  const [busy,setBusy]=useState(false);
-  const [stopping,setStopping]=useState(false);
-  const [progress,setProgress]=useState<DiskProgress>();
-  const [listing,setListing]=useState<Listing>();
-  const [trail,setTrail]=useState<Crumb[]>([]);
-  const [selected,setSelected]=useState<DiskEntry>();
-  const [notice,setNotice]=useState('');
-  const active=useRef('');
-  const navigation=useRef(0);
-  const [loading,setLoading]=useState(false);
-  const error=(cause:unknown)=>message.error(String(cause));
-  const pick=async()=>{
+  const { message } = App.useApp();
+  const visible = useLocation().pathname === "/disk";
+  const [root, setRoot] = useState("/");
+  const [job, setJob] = useState("");
+  const [progress, setProgress] = useState<Snapshot>();
+  const [listing, setListing] = useState<Listing>();
+  const [trail, setTrail] = useState<Crumb[]>([]);
+  const [origin, setOrigin] = useState("center");
+  const [limit, setLimit] = useState(200);
+  const [context, setContext] = useState<{
+    job: string;
+    id: number;
+    x: number;
+    y: number;
+  }>();
+  const closeContext = useCallback(() => setContext(undefined), []);
+  const showContext = (event: React.MouseEvent, entry: DiskEntry) => {
+    event.preventDefault();
+    setContext({ job, id: entry.id, x: event.clientX, y: event.clientY });
+  };
+  const [selectedId, setSelectedId] = useState<number>();
+  const [hover, setHover] = useState<number>();
+  const [paused, setPaused] = useState(false);
+  const [hidden, setHidden] = useState(document.hidden);
+  const [volume, setVolume] = useState<Volume>();
+  const [rate, setRate] = useState(0);
+  const [notice, setNotice] = useState("");
+  const [clearing, setClearing] = useState(false);
+  const owner = useRef<{ id: string; started: Promise<void> } | undefined>(
+    undefined,
+  );
+  const lastSpeed = useRef({ time: 0, files: 0 });
+  const ready = isTauri();
+  const dir = trail.at(-1)?.id ?? 0;
+  const scanning = !!job && (!progress || progress.phase === "scanning");
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      !!owner.current &&
+      currentLocation.pathname === "/disk" &&
+      nextLocation.pathname !== "/disk",
+  );
+  const report = (cause: unknown) => message.error(String(cause));
+
+  const clear = useCallback(async () => {
+    const task = owner.current;
+    if (task) {
+      await task.started.catch(() => {});
+      await disk.clear(task.id);
+    }
+    if (owner.current !== task) return;
+    owner.current = undefined;
+    setContext(undefined);
+    setJob("");
+    setProgress(undefined);
+    setListing(undefined);
+    setTrail([]);
+    setSelectedId(undefined);
+    setHover(undefined);
+    setNotice("");
+    setPaused(false);
+    setLimit(200);
+  }, []);
+  useEffect(
+    () => () => {
+      const task = owner.current;
+      if (task)
+        void task.started.then(() => disk.clear(task.id)).catch(() => {});
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!visible || !ready) return;
+    let disposed = false,
+      version = 0;
+    const update = async () => {
+      const myVersion = ++version;
+      let value = document.hidden;
+      if (!value) {
+        try {
+          const w = getCurrentWindow();
+          value = !(await w.isVisible()) || (await w.isMinimized());
+        } catch {
+          /* Browser previews use document visibility. */
+        }
+      }
+      if (!disposed && myVersion === version) setHidden(value);
+    };
+    void update();
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("focus", update);
+    window.addEventListener("blur", update);
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("focus", update);
+      window.removeEventListener("blur", update);
+    };
+  }, [visible, ready]);
+  useEffect(() => {
+    if (!visible || hidden || !ready) return;
+    let disposed = false;
+    setVolume(undefined);
+    const update = () =>
+      void disk
+        .volume(root)
+        .then((v) => {
+          if (!disposed) setVolume(v);
+        })
+        .catch(() => {
+          if (!disposed) setVolume(undefined);
+        });
+    update();
+    const timer = setInterval(update, 10000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [visible, hidden, ready, root]);
+  useEffect(() => {
+    const task = owner.current;
+    if (!task || !job) return;
+    let disposed = false;
+    void task.started
+      .then(() => {
+        if (!disposed) return disk.control(job, { hidden });
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, [job, hidden]);
+  useEffect(() => {
+    if (!job || !visible || hidden) return;
+    const task = owner.current;
+    let disposed = false,
+      timer: ReturnType<typeof setTimeout>,
+      revision: number | null = null;
+    const poll = async () => {
+      try {
+        await task?.started;
+        if (disposed) return;
+        const result = await disk.list(job, dir, limit, revision);
+        if (disposed) return;
+        revision = result.revision;
+        setProgress(result);
+        if (result.view) {
+          if (result.view.id !== dir) setTrail([{ id: 0, name: root }]);
+          setListing(result.view);
+        }
+        const now = performance.now(),
+          prev = lastSpeed.current;
+        if (now - prev.time >= 700) {
+          setRate(
+            Math.max(
+              0,
+              Math.round(
+                ((result.files - prev.files) * 1000) / (now - prev.time),
+              ),
+            ),
+          );
+          lastSpeed.current = { time: now, files: result.files };
+        }
+        if (
+          result.phase === "scanning" ||
+          (result.phase === "watching" && !paused)
+        )
+          timer = setTimeout(poll, result.phase === "scanning" ? 280 : 650);
+      } catch (e) {
+        if (!disposed) setNotice(String(e));
+      }
+    };
+    void poll();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [job, dir, limit, visible, hidden, paused, root]);
+
+  const start = async () => {
+    const previous = owner.current;
+    const id = crypto.randomUUID();
+    const started = (async () => {
+      if (previous) {
+        await previous.started.catch(() => {});
+        await disk.clear(previous.id);
+      }
+      await disk.start(id, root);
+    })();
+    owner.current = { id, started };
+    setJob(id);
+    setListing(undefined);
+    setProgress(undefined);
+    setSelectedId(undefined);
+    setPaused(false);
+    setHover(undefined);
+    setLimit(200);
+    setTrail([{ id: 0, name: root }]);
+    setNotice("");
+    setRate(0);
+    lastSpeed.current = { files: 0, time: performance.now() };
     try {
-      const path=await disk.pick();
-      if(!path || path===root)return;
-      navigation.current++;setLoading(false);setRoot(path);setListing(undefined);setSelected(undefined);setTrail([]);setProgress(undefined);setJob('');setNotice('');
-    } catch(cause){error(cause)}
+      await started;
+    } catch (e) {
+      if (owner.current?.id === id) {
+        await clear();
+        setNotice(String(e));
+      }
+    }
   };
-  const start=async()=>{
-    if(active.current)return;
-    const id=crypto.randomUUID();
-    active.current=id;navigation.current++;setLoading(false);setBusy(true);setStopping(false);setNotice('');
-    setProgress({files:0,bytes:0,skipped:0});
-    try{
-      const result=await disk.scan(id,root,value=>{if(active.current===id)setProgress(value)});
-      const view=await disk.list(id,0);
-      setJob(id);setListing(view);setSelected(undefined);setProgress(result);
-      setTrail([{id:0,name:root}]);
-      setNotice(`${result.files.toLocaleString()} 个文件 · ${bytes(result.bytes)}${result.skipped?` · 部分结果，跳过 ${result.skipped} 项`:''}`);
-    }catch(cause){setNotice(String(cause))}
-    finally{active.current='';setBusy(false);setStopping(false)}
+  const pick = async () => {
+    try {
+      const path = await disk.pick();
+      if (path && path !== root) {
+        await clear();
+        setRoot(path);
+      }
+    } catch (e) {
+      report(e);
+    }
   };
-  const stop=async()=>{
-    setStopping(true);
-    try{await disk.stop(active.current)}catch(cause){setStopping(false);error(cause)}
+  const control = async (action: "stop" | "pause") => {
+    try {
+      await owner.current?.started;
+      if (action === "stop") {
+        await disk.control(job, { stop: true });
+      } else {
+        await disk.control(job, { paused: !paused });
+        setPaused(!paused);
+      }
+    } catch (e) {
+      report(e);
+    }
   };
-  const browse=async(next:Crumb[],offset=0)=>{
-    const request=++navigation.current;
-    setLoading(true);
-    try{
-      const view=await disk.list(job,next[next.length-1].id,offset);
-      if(request!==navigation.current)return;
-      setListing(last=>offset&&last?{...view,entries:[...last.entries,...view.entries]}:view);
-      if(!offset){setTrail(next);setSelected(undefined)}
-    } catch(cause){if(request===navigation.current)error(cause)}
-    finally{if(request===navigation.current)setLoading(false)}
+  const browse = (next: Crumb[], origin = "center") => {
+    setOrigin(origin);
+    setTrail(next);
+    setLimit(200);
+    setHover(undefined);
+    setSelectedId(undefined);
+    setListing(undefined);
   };
-  const open=(entry:DiskEntry)=>{
-    if(entry.directory)void browse([...trail,entry]);
-    else setSelected(entry);
+  const open = (entry: DiskEntry, origin = "center") => {
+    if (entry.directory) browse([...trail, entry], origin);
+    else setSelectedId(entry.id);
   };
-  const ready=isTauri();
-  const currentPath=selected&&listing?`${listing.path.replace(/\/$/,'')}/${selected.name}`:listing?.path;
-  return <div className="page disk-page">
-    <div className="toolbar"><Button size="small" icon={<IconFolder size={15}/>} disabled={busy||!ready} onClick={()=>void pick()}>选择目录</Button>
-      <Button size="small" disabled={!ready||stopping} onClick={()=>void (busy?stop():start())}>{busy?(stopping?'正在停止…':'停止扫描'):listing?'重新扫描':'扫描'}</Button>
-      <span className="disk-root mono" title={root}>{root}</span>
-    </div>
-    <ResizableWorkspace label="容量排行" sidebar={<aside className="disk-ranking">
-      <header><strong>容量排行</strong><small>{!busy&&listing?`${listing.count} 项`:''}</small></header>
-      {!busy&&listing&&<div className="disk-rows">{listing.entries.map(entry=><button key={entry.id} className={selected?.id===entry.id?'is-selected':''} onClick={()=>open(entry)} title={entry.name}>
-        {entry.directory?<IconFolder size={14}/>:<IconFile size={14}/>}<span>{entry.name}</span><small>{bytes(entry.size)}</small><small>{listing.size?(100*entry.size/listing.size).toFixed(1):0}%</small>
-      </button>)}{listing.entries.length<listing.count&&<Button size="small" type="text" disabled={loading} onClick={()=>void browse(trail,listing.entries.length)}>显示更多</Button>}</div>}
-    </aside>}>
-      <div className="disk-body">
-        {busy?<Empty icon={<IconFolder/>} title="正在扫描…" description={`${progress?.files.toLocaleString()??0} 个文件 · ${bytes(progress?.bytes??0)}`}/>:
-          listing?<><nav aria-label="目录路径">{trail.map((item,i)=><Button type="text" size="small" key={item.id} title={item.name} disabled={i===trail.length-1} onClick={()=>void browse(trail.slice(0,i+1))}>{item.name}</Button>)}</nav>
-          {listing.size>0?<Treemap entries={listing.entries} total={listing.size} selected={selected?.id} onOpen={open}/>:<Empty icon={<IconFolder/>} title="没有已统计的占用空间" description={listing.count?'可在右侧浏览项目。':'此目录没有可显示的项目。'}/>}
-          <footer><span title={currentPath}>{currentPath}</span>
-          <IconAction label="复制路径" icon={<IconCopy size={14}/>} onClick={()=>void writeClipboard(currentPath!).catch(error)}/>
-          <IconAction label="在 Finder 中显示" icon={<IconArrowUpRight size={15}/>} onClick={()=>void disk.reveal(job,selected?.id??trail[trail.length-1].id).catch(error)}/></footer></>:
-          <Empty icon={<IconFolder/>} title="分析本地目录" description={ready?'选择目录后点「扫描」，查看文件和子目录的空间占用。':'请在桌面应用中扫描本地目录。'}/>}
-        {!busy&&notice&&<div className="disk-notice" role="status">{notice}</div>}
+  const selected = listing?.entries.find((e) => e.id === selectedId);
+  const currentPath =
+    selected && listing
+      ? `${listing.path.replace(/\/$/, "")}/${selected.name}`
+      : listing?.path;
+  const phase = scanning
+    ? "扫描中"
+    : progress?.phase === "partial"
+      ? "已停止 · 部分结果"
+      : progress?.phase === "watching"
+        ? paused
+          ? "更新已暂停"
+          : "自动更新中"
+        : progress?.phase === "error"
+          ? "扫描中断"
+          : "扫描完成";
+  return (
+    <div className="page disk-page">
+      <div className="toolbar">
+        <Button
+          size="small"
+          icon={<IconFolder size={15} />}
+          disabled={scanning || !ready || clearing}
+          onClick={() => void pick()}
+        >
+          选择目录
+        </Button>
+        <Button
+          size="small"
+          disabled={!ready || clearing}
+          onClick={() => void (scanning ? control("stop") : start())}
+        >
+          {scanning ? "停止扫描" : job ? "重新扫描" : "扫描"}
+        </Button>
+        {progress?.phase === "watching" && (
+          <Button
+            size="small"
+            type="text"
+            onClick={() => void control("pause")}
+          >
+            {paused ? "继续更新" : "暂停更新"}
+          </Button>
+        )}
+        <span className="disk-root mono" title={root}>
+          {root}
+        </span>
       </div>
-    </ResizableWorkspace>
-  </div>;
+      {volume && (
+        <div className="disk-volume">
+          <strong>所在磁盘</strong>
+          <progress value={volume.used} max={volume.total} />
+          <span>
+            已用 {bytes(volume.used)} / 总计 {bytes(volume.total)}
+          </span>
+          <span>可用 {bytes(volume.available)}</span>
+        </div>
+      )}
+      <ResizableWorkspace
+        label="容量排行"
+        sidebar={
+          <aside className="disk-ranking">
+            <header>
+              <strong>容量排行</strong>
+              <small>{listing ? `${listing.count} 项` : ""}</small>
+            </header>
+            {listing && (
+              <div className="disk-rows">
+                {listing.entries.map((entry) => (
+                  <button
+                    key={entry.id}
+                    className={
+                      selectedId === entry.id || hover === entry.id
+                        ? "is-selected"
+                        : ""
+                    }
+                    onContextMenu={(event) => showContext(event, entry)}
+                    onClick={() => open(entry)}
+                    title={entry.name}
+                  >
+                    {entry.directory ? (
+                      <IconFolder size={14} />
+                    ) : (
+                      <IconFile size={14} />
+                    )}
+                    <span>{entry.name}</span>
+                    <small>{bytes(entry.size)}</small>
+                    <small>
+                      {listing.size
+                        ? ((100 * entry.size) / listing.size).toFixed(1)
+                        : 0}
+                      %
+                    </small>
+                  </button>
+                ))}
+                {listing.entries.length < listing.count && (
+                  <Button
+                    size="small"
+                    type="text"
+                    onClick={() => setLimit((v) => v + 200)}
+                  >
+                    显示更多
+                  </Button>
+                )}
+              </div>
+            )}
+          </aside>
+        }
+      >
+        <div className="disk-body">
+          {job ? (
+            <>
+              <nav aria-label="目录路径">
+                {trail.map((item, i) => (
+                  <Button
+                    type="text"
+                    size="small"
+                    key={item.id}
+                    title={item.name}
+                    disabled={i === trail.length - 1}
+                    onClick={() => browse(trail.slice(0, i + 1))}
+                  >
+                    {item.name}
+                  </Button>
+                ))}
+              </nav>
+              {listing && listing.size > 0 ? (
+                <Treemap
+                  key={dir}
+                  origin={origin}
+                  path={listing.path}
+                  scanning={scanning}
+                  entries={listing.entries}
+                  total={listing.size}
+                  selected={selectedId}
+                  onHover={setHover}
+                  onContextMenu={showContext}
+                  onOpen={open}
+                />
+              ) : (
+                <Empty
+                  icon={<IconFolder />}
+                  title={scanning ? "正在统计目录…" : "没有已统计的占用空间"}
+                  description={
+                    scanning ? "首批结果将在这里显示。" : "可在右侧浏览项目。"
+                  }
+                />
+              )}
+              {currentPath && (
+                <footer>
+                  <span title={currentPath}>{currentPath}</span>
+                  <IconAction
+                    label="复制路径"
+                    icon={<IconCopy size={14} />}
+                    onClick={() =>
+                      void writeClipboard(currentPath).catch(report)
+                    }
+                  />
+                  <IconAction
+                    label="在 Finder 中显示"
+                    icon={<IconArrowUpRight size={15} />}
+                    onClick={() =>
+                      void disk.reveal(job, selected?.id ?? dir).catch(report)
+                    }
+                  />
+                </footer>
+              )}
+            </>
+          ) : (
+            <Empty
+              icon={<IconFolder />}
+              title="分析本地目录"
+              description={
+                ready
+                  ? "选择目录后点「扫描」，查看文件和子目录的空间占用。"
+                  : "请在桌面应用中扫描本地目录。"
+              }
+            />
+          )}
+          {job && (
+            <div className={`disk-status ${scanning ? "scanning" : ""}`}>
+              <b>{phase}</b>
+              <span>
+                {(progress?.files ?? 0).toLocaleString()} 个文件 ·{" "}
+                {bytes(progress?.bytes ?? 0)}
+              </span>
+              {scanning && (
+                <>
+                  <span>{rate.toLocaleString()} 文件/秒</span>
+                  <small title={progress?.current}>{progress?.current}</small>
+                </>
+              )}
+              {!!progress?.skipped && <small>跳过 {progress.skipped} 项</small>}
+            </div>
+          )}
+          {(notice || progress?.warning) && (
+            <div className="disk-notice" role="status">
+              {notice || progress?.warning}
+            </div>
+          )}
+        </div>
+      </ResizableWorkspace>
+      {visible && context && context.job === job && (
+        <RowContextMenu
+          key={`${context.id}:${context.x}:${context.y}`}
+          point={context}
+          onClose={closeContext}
+          items={[
+            { key: "path", label: "复制目录" },
+            { key: "remove", label: "复制删除命令" },
+          ]}
+          onAction={async (key) => {
+            try {
+              const path = await disk.path(context.job, context.id);
+              await writeClipboard(
+                key === "remove"
+                  ? `rm -rf -- ${quoteShellArgument(path)}`
+                  : path,
+              );
+              message.success(
+                key === "remove" ? "删除命令已复制" : "路径已复制",
+              );
+            } catch (error) {
+              report(error);
+            }
+          }}
+        />
+      )}
+      <Modal
+        open={blocker.state === "blocked"}
+        centered
+        title="离开磁盘分析？"
+        okText="离开并清除"
+        cancelText="留在磁盘"
+        confirmLoading={clearing}
+        onCancel={() => {
+          if (!clearing) blocker.reset?.();
+        }}
+        onOk={async () => {
+          setClearing(true);
+          try {
+            await clear();
+            blocker.proceed?.();
+          } catch (e) {
+            report(e);
+          } finally {
+            setClearing(false);
+          }
+        }}
+      >
+        {scanning
+          ? "离开将停止扫描，并清除本次结果。"
+          : "离开将停止更新，并清除本次结果。"}
+      </Modal>
+    </div>
+  );
 }
