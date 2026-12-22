@@ -20,6 +20,7 @@ import {
   type Listing,
   type Snapshot,
   type Volume,
+  type DeleteTarget,
 } from "@/services/disk";
 import { writeClipboard } from "@/services/clipboard";
 import Treemap, { bytes, mapEntries } from "./Treemap";
@@ -42,6 +43,9 @@ export default function Disk() {
     x: number;
     y: number;
   }>();
+  const [removal, setRemoval] = useState<{job: string; id: number; target: DeleteTarget}>();
+  const [deleting, setDeleting] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const closeContext = useCallback(() => setContext(undefined), []);
   const showContext = (event: React.MouseEvent, entry: DiskEntry) => {
     event.preventDefault();
@@ -85,6 +89,7 @@ export default function Disk() {
     if (owner.current !== task) return;
     owner.current = undefined;
     setContext(undefined);
+    setRemoval(undefined);
     setJob("");
     setProgress(undefined);
     setListing(undefined);
@@ -210,7 +215,7 @@ export default function Disk() {
       disposed = true;
       clearTimeout(timer);
     };
-  }, [job, dir, limit, visible, hidden, paused, root]);
+  }, [job, dir, limit, visible, hidden, paused, root, refreshKey]);
 
   const start = async () => {
     const previous = owner.current;
@@ -511,9 +516,15 @@ export default function Disk() {
           items={[
             { key: "path", label: "复制目录" },
             { key: "remove", label: "复制删除命令" },
+            { key: "delete", label: "删除", danger: true },
           ]}
           onAction={async (key) => {
             try {
+              if (key === "delete") {
+                const target = await disk.deleteTarget(context.job, context.id);
+                if (owner.current?.id === context.job) setRemoval({ job: context.job, id: context.id, target });
+                return;
+              }
               const path = await disk.path(context.job, context.id);
               await writeClipboard(
                 key === "remove"
@@ -529,6 +540,36 @@ export default function Disk() {
           }}
         />
       )}
+      <Modal
+        open={!!removal && removal.job === job && visible}
+        centered
+        title="永久删除这个项目？"
+        okText="永久删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={deleting}
+        onCancel={() => { if (!deleting) setRemoval(undefined); }}
+        onOk={async () => {
+          if (!removal || deleting) return;
+          setDeleting(true);
+          try {
+            await disk.deleteEntry(removal.job, removal.id, removal.target);
+            setSelectedId(current => current === removal.id ? undefined : current);
+            setHover(undefined);
+            setRefreshKey(value => value + 1);
+            message.success("已永久删除");
+          } catch (error) {
+            report(error);
+          } finally {
+            setDeleting(false);
+            setRemoval(undefined);
+          }
+        }}
+      >
+        此操作会跳过废纸篓，无法撤销。
+        {removal?.target.directory && "目录中的所有内容也将被永久删除。"}
+        <p className="disk-delete-path">{removal?.target.path}</p>
+      </Modal>
       <Modal
         open={blocker.state === "blocked"}
         centered

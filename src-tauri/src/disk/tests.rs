@@ -175,3 +175,54 @@ fn parallel_directory_batches_count_cross_directory_links_once() {
     .unwrap();
     assert_eq!(tree.lock().unwrap().bytes(), expected - allocated);
 }
+
+#[test]
+fn delete_confirmation_identifies_the_entry_at_the_displayed_path() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("同名 替换.txt");
+    fs::write(&path, b"original").unwrap();
+    let mut tree = Tree::new(fixture.0.clone());
+    read::entries(&fixture.0, |items, _| {
+        for item in items {
+            tree.put(0, item);
+        }
+        true
+    })
+    .unwrap();
+    assert!(delete_target(&tree, 0).is_err());
+    let id = tree.lookup(&path).unwrap();
+    let confirmed = delete_target(&tree, id).unwrap();
+    assert_eq!(Path::new(&confirmed.path), path);
+    fs::rename(&path, fixture.0.join("original")).unwrap();
+    assert!(delete_target(&tree, id).is_err());
+    fs::write(&path, b"replacement").unwrap();
+    assert!(confirmed != delete_target(&tree, id).unwrap());
+}
+
+#[test]
+fn permanent_delete_removes_directory_contents_but_preserves_symlink_targets() {
+    let fixture = Fixture::new();
+    let external = Fixture::new();
+    let directory = fixture.0.join("目录");
+    fs::create_dir(&directory).unwrap();
+    let outside = external.0.join("kept");
+    fs::write(&outside, b"keep").unwrap();
+    fs::write(directory.join("file"), b"delete").unwrap();
+    std::os::unix::fs::symlink(&external.0, directory.join("link")).unwrap();
+    let link = fixture.0.join("standalone link");
+    std::os::unix::fs::symlink(&external.0, &link).unwrap();
+    let mut tree = Tree::new(fixture.0.clone());
+    read::entries(&fixture.0, |items, _| {
+        for item in items {
+            tree.put(0, item);
+        }
+        true
+    })
+    .unwrap();
+    for path in [&link, &directory] {
+        let target = delete_target(&tree, tree.lookup(path).unwrap()).unwrap();
+        remove_from_disk(&target).unwrap();
+        assert!(fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+    }
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+}

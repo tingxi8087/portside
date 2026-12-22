@@ -25,6 +25,7 @@ export type Snapshot = {
   view: Listing | null;
 };
 export type Volume = { total: number; used: number; available: number };
+export type DeleteTarget = { path: string; identity: string; directory: boolean };
 export const disk = {
   pick: () => invoke<string | null>("pick_directory"),
   volume: (path: string) => invoke<Volume>("disk_volume", { path }),
@@ -39,5 +40,7 @@ export const disk = {
     invoke<Snapshot>("disk_list", { job, id, limit, revision }),
   path: (job: string, id: number) =>
     invoke<string>("disk_entry_path", { job, id }),
+  deleteTarget: (job: string, id: number) => invoke<DeleteTarget>("disk_delete_target", { job, id }),
+  deleteEntry: (job: string, id: number, target: DeleteTarget) => invoke<void>("disk_delete", { job, id, target }),
   reveal: (job: string, id: number) => invoke<void>("disk_reveal", { job, id }),
 };

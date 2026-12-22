@@ -150,6 +150,9 @@ fn read_directory(
             return false;
         }
         let mut t = tree.lock().unwrap();
+        if !t.is_directory(id) {
+            return false;
+        }
         let mut discovered = Vec::new();
         t.skipped += skipped;
         t.batch(id, |t| {
@@ -185,7 +188,9 @@ fn read_directory(
         Ok(()) => {
             if let Some(stale) = stale {
                 for child in stale {
-                    t.remove(child)
+                    if t.path(child).is_some() {
+                        t.remove(child);
+                    }
                 }
                 t.revision += 1
             }
@@ -428,6 +433,77 @@ pub fn disk_entry_path(
     path.into_os_string()
         .into_string()
         .map_err(|_| "此路径无法准确复制为文本".into())
+}
+
+#[derive(Serialize, serde::Deserialize, PartialEq)]
+pub struct DeleteTarget {
+    path: String,
+    identity: String,
+    directory: bool,
+}
+
+fn delete_target(tree: &Tree, id: usize) -> Result<DeleteTarget, String> {
+    if id == 0 {
+        return Err("不能删除扫描根目录".into());
+    }
+    let path = tree.path(id).ok_or("项目已移除")?;
+    let parent = path.parent().ok_or("无效路径")?;
+    if fs::canonicalize(parent).map_err(|e| e.to_string())? != parent {
+        return Err("上级目录已变化，请重新扫描".into());
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    Ok(DeleteTarget {
+        path: path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "无法准确显示完整路径")?,
+        directory: meta.is_dir(),
+        identity: format!("{}:{}", meta.dev(), meta.ino()),
+    })
+}
+
+#[tauri::command]
+pub fn disk_delete_target(
+    state: tauri::State<DiskState>,
+    job: String,
+    id: usize,
+) -> Result<DeleteTarget, String> {
+    state.with(&job, |j| delete_target(&j.tree.lock().unwrap(), id))?
+}
+
+fn remove_from_disk(target: &DeleteTarget) -> std::io::Result<()> {
+    if target.directory {
+        fs::remove_dir_all(&target.path)
+    } else {
+        fs::remove_file(&target.path)
+    }
+}
+
+#[tauri::command]
+pub async fn disk_delete(
+    state: tauri::State<'_, DiskState>,
+    job: String,
+    id: usize,
+    target: DeleteTarget,
+) -> Result<(), String> {
+    let tree = state.with(&job, |j| j.tree.clone())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if delete_target(&tree.lock().unwrap(), id)? != target {
+            return Err("项目已变化，请重新确认删除".into());
+        }
+        remove_from_disk(&target).map_err(|e| format!("删除失败：{e}"))?;
+        let mut t = tree.lock().unwrap();
+        if t.path(id).is_some()
+            && fs::symlink_metadata(&target.path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            t.remove(id);
+            t.revision += 1;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
